@@ -181,6 +181,13 @@ horizon-server stop
 Report your numbers with the machine, the player count and the view/simulation distance, or they
 cannot be compared.
 
+For a native-client chunk delivery workload, add `--bot-ack-mode 64` to
+`tools/server_bench.py`. The default uses adaptive vanilla acknowledgements;
+the native client requests a fixed 64 chunks per tick. Reports record the
+requested mode in settings and, when reported by the bot, the observed mode
+for each run. Compare like with like: fixed acknowledgements do not turn
+scripted clients into player-physics or rendering tests.
+
 ## Fast flight: 200 blocks/s at a 32-chunk view
 
 These are test recipes, not measured results. Build `horizon-bots` from the same
