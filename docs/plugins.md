@@ -33,7 +33,7 @@ Set-Location $server
 
 For a faster development build, add `-Profile fast` to the installer command.
 
-On Linux and macOS, run `PREFIX="$HOME/SideriteServer" sh ./install.sh` from the checkout.
+On Linux and macOS, run `PREFIX="$HOME/SideriteServer" sh ./install-legacy.sh` from the checkout.
 Use the same preparation and initialization steps with the binaries under `$HOME/SideriteServer/bin`.
 
 ## First plugin on Windows 11

@@ -26,7 +26,7 @@ try {
     Copy-Item -LiteralPath (Join-Path $output 'horizon-prepare.exe') -Destination $bin -Force
     Copy-Item -LiteralPath (Join-Path $output 'siderite-plugin.exe') -Destination $bin -Force
     Write-Host "Installed Siderite in $bin"
-    Write-Host 'Follow the setup steps in README.md to prepare Minecraft 26.3 and start the server.'
+    Write-Host 'Follow the setup steps in docs/hosting.md to prepare Minecraft 26.3 and start the server.'
 } finally {
     Pop-Location
 }

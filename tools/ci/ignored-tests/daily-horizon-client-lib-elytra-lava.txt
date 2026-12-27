@@ -1,0 +1,2 @@
+horizon-client-lib motion::tests::a_glide_in_lava_travels_like_a_glide lib daily resources
+horizon-client-lib motion::tests::a_glide_starts_in_lava_but_not_in_water lib daily resources
