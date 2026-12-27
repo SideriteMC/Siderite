@@ -25,3 +25,5 @@ an old world before opening a copy on 26.4.1. Do not copy old resources.
 ## Plugin SDK (26.3 source builds)
 
 The source tree on `main` targets Minecraft 26.3. It includes [TOML plugins](examples/plugins/) and the [Rust SDK](docs/plugins.md) for commands, chat, rewards, timers, and build rules. Build using `install-legacy.sh` on Linux or `install.ps1` on Windows. The separate pinned 26.4.1 installer above does not include this SDK yet. Paper, Bukkit and Spigot JARs are not supported.
+
+Browse the [Siderite plugin catalog](https://sideritemc.github.io/Plugins/) and [submit plugins](https://sideritemc.github.io/Plugins/#submit). Check the API compatibility of your server before installing.
