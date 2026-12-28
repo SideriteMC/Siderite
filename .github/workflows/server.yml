@@ -10,9 +10,9 @@ concurrency:
 jobs:
   build:
     # Match the Linux release floor; -latest can silently bump the required glibc.
-    runs-on: ubuntu-22.04
+    runs-on: blacksmith-4vcpu-ubuntu-2204
     steps:
-      - uses: actions/checkout@v7
+      - uses: useblacksmith/checkout@v1
         with:
           # The pull request's merge commit and its parents, to diff against the base.
           fetch-depth: 2
@@ -62,9 +62,9 @@ jobs:
             siderite-server-linux-x86_64.tar.gz
 
   build-arm:
-    runs-on: ubuntu-24.04-arm
+    runs-on: blacksmith-4vcpu-ubuntu-2404-arm
     steps:
-      - uses: actions/checkout@v7
+      - uses: useblacksmith/checkout@v1
         with:
           # The pull request's merge commit and its parents, to diff against the base.
           fetch-depth: 2

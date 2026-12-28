@@ -19,7 +19,7 @@ jobs:
     # job would run with a write-capable PAT. Same-repo PRs and manual dispatches
     # (including manual runs targeting a fork PR) proceed.
     if: vars.AGENT_AUTOMATION_ENABLED != 'false' && (github.event_name == 'workflow_dispatch' || github.event.pull_request.head.repo.full_name == github.repository)
-    runs-on: ubuntu-latest
+    runs-on: blacksmith-4vcpu-ubuntu-2604
     permissions:
       contents: read
     outputs:
@@ -37,13 +37,13 @@ jobs:
             exit 1
           fi
       # Always the base branch copy: a pull request must never control the gate that runs with a PAT.
-      - uses: actions/checkout@v7
+      - uses: useblacksmith/checkout@v1
         with:
           ref: ${{ inputs.pr_number && 'main' || github.event.pull_request.base.ref }}
           token: ${{ secrets.AGENT_GITHUB_TOKEN }}
       - name: Fallback copy of the gate script from the pull request head (bootstrap only)
         continue-on-error: true
-        uses: actions/checkout@v7
+        uses: useblacksmith/checkout@v1
         with:
           path: .agent-head
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
@@ -73,7 +73,7 @@ jobs:
   review:
     needs: preflight
     if: vars.AGENT_AUTOMATION_ENABLED != 'false' && needs.preflight.outputs.run == 'true'
-    runs-on: ubuntu-latest
+    runs-on: blacksmith-4vcpu-ubuntu-2604
     timeout-minutes: 180
     concurrency:
       group: agent-review-${{ needs.preflight.outputs.pr_number }}
@@ -91,7 +91,7 @@ jobs:
     steps:
       # Base branch only, no persisted credentials: the reviewer reads the diff and must
       # never push to the PR branch or execute PR-controlled code with secrets present.
-      - uses: actions/checkout@v7
+      - uses: useblacksmith/checkout@v1
         with:
           ref: ${{ inputs.pr_number && 'main' || github.event.pull_request.base.ref }}
           token: ${{ secrets.AGENT_GITHUB_TOKEN }}
@@ -109,7 +109,7 @@ jobs:
 
       - name: Fallback prompt copy from the pull request head (bootstrap only)
         continue-on-error: true
-        uses: actions/checkout@v7
+        uses: useblacksmith/checkout@v1
         with:
           path: .agent-head
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
