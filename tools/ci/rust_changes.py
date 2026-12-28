@@ -72,6 +72,16 @@ def needs_server_build(paths):
                or path.startswith(".cargo/") or path in SERVER_BUILD_CHECK for path in paths)
 
 
+# server.yml's builds: what needs_rust selects, less the installer, panel and GitHub files no crate compiles.
+SERVER_ARTIFACTS_CHECK = ".github/workflows/server.yml"
+SERVER_ARTIFACTS_SKIP = (".github/", "packaging/server/")
+
+
+def needs_server_artifacts(paths):
+    return needs_rust(path for path in paths if path == SERVER_ARTIFACTS_CHECK or not (
+        path.startswith(SERVER_ARTIFACTS_SKIP) or path in {"install.sh", "install.ps1"}))
+
+
 def needs_launcher(paths):
     return any(path in ROOT_RUST or path in LAUNCHER_CHECK or (
         path.startswith(tuple(release_train.LAUNCHER_PATHS))
@@ -246,6 +256,7 @@ if __name__ == "__main__":
     parser.add_argument("head")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--launcher", action="store_true", help="answer for the launcher instead")
+    mode.add_argument("--server-artifacts", action="store_true", help="answer for server.yml's builds instead")
     mode.add_argument("--all", action="store_true", help="emit the Rust, launcher and tooling selections at once")
     args = parser.parse_args()
     changes = changed_entries(args.base, args.head)
@@ -253,6 +264,8 @@ if __name__ == "__main__":
     if args.all:
         for name, required in selections(changes).items():
             print(f"{name}={str(required).lower()}")
+    elif args.server_artifacts:
+        print(f"required={str(needs_server_artifacts(paths)).lower()}")
     else:
         needs = needs_launcher if args.launcher else needs_rust
         print(f"required={str(needs(paths)).lower()}")

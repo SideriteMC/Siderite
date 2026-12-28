@@ -18,6 +18,13 @@ class ConcurrencyTests(unittest.TestCase):
             "cancel-in-progress": "${{ github.event_name == 'pull_request' }}",
         })
 
+    def test_server_builds_replace_pull_requests_but_never_a_push(self):
+        workflow = yaml.safe_load((ROOT / ".github/workflows/server.yml").read_text())
+        self.assertEqual(workflow["concurrency"], {
+            "group": "server-${{ github.event.pull_request.number || github.run_id }}",
+            "cancel-in-progress": "${{ github.event_name == 'pull_request' }}",
+        })
+
 
 if __name__ == "__main__":
     unittest.main()
