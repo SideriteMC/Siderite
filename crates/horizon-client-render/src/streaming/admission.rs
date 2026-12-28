@@ -1,5 +1,44 @@
 use std::collections::VecDeque;
 
+/// Server updates can be much further apart than 50 ms. Give terrain
+/// workers enough work to cover that gap, with at most eight normal
+/// batches in flight. A slow update alone must not trigger a burst of
+/// installs. Grow the budget only for work already in the pipeline.
+pub(super) fn server_limits(
+    avg_ms: f64,
+    workers: usize,
+    waiting: usize,
+    finishing: usize,
+) -> (usize, usize) {
+    if avg_ms <= 38.0 {
+        return (usize::MAX, workers);
+    }
+    let slots = (avg_ms / 50.0).clamp(1.0, 8.0);
+    let lanes = (workers as f64 * slots).ceil() as usize;
+    let base = if avg_ms > 48.0 {
+        ((avg_ms / 12.5).round() as usize).clamp(4, 32)
+    } else if avg_ms > 42.0 {
+        12
+    } else {
+        32
+    };
+    // Keep both the existing normal batch ceiling and the amount of
+    // work a worker pool can feed in mind when draining a backlog.
+    let ceiling = ((32.0 * slots).ceil() as usize)
+        .min(lanes.saturating_mul(2))
+        .max(base);
+    // Reserve room for the previous submission. Otherwise a batch that
+    // clears the ready queue immediately loses its installation budget
+    // and sits through another tick. Both stages still share the ceiling.
+    let updates = (4.0 / slots).ceil() as usize;
+    (
+        base.saturating_add(waiting.div_ceil(updates.max(1)))
+            .max(finishing)
+            .min(ceiling),
+        lanes,
+    )
+}
+
 /// Take completed results in order, spending the update's budget only on
 /// finished columns. Other results (e.g. saves and lighting) must keep flowing.
 /// The retained FIFO isn't walked or copied on every overloaded update.
@@ -38,6 +77,25 @@ mod tests {
         Other,
     }
     use Completion::*;
+
+    #[test]
+    fn spaced_updates_keep_workers_fed_and_drain_ready_columns_in_bounded_batches() {
+        // A 150 ms tick leaves room for three normal worker batches.
+        // Without any backlog the admission pace remains 80 columns/s.
+        assert_eq!(server_limits(150.0, 8, 0, 0), (12, 24));
+        // A drained queue must not stall the 36 jobs just submitted.
+        assert_eq!(server_limits(150.0, 8, 0, 36), (36, 24));
+        let mut waiting = 80;
+        for _ in 0..10 {
+            let (limit, _) = server_limits(150.0, 8, waiting, 0);
+            waiting = (waiting + 12).saturating_sub(limit);
+        }
+        assert!(waiting < 5);
+        // Even when updates are far apart, bound the effect of one spike.
+        assert_eq!(server_limits(300.0, 8, 60, 0), (84, 48));
+        assert_eq!(server_limits(2000.0, 8, usize::MAX, usize::MAX), (128, 64));
+        assert_eq!(server_limits(30.0, 8, 0, 0), (usize::MAX, 8));
+    }
 
     #[test]
     fn burst_is_paced_across_updates_without_stalling_other_results() {

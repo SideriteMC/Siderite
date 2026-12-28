@@ -1,5 +1,24 @@
 #!/usr/bin/env bash
-# Siderite Linux bootstrap for Minecraft Java 26.4.1.
+# With PREFIX, install a checkout for CI and developers. A piped install bootstraps a new server.
+if [ -n "${PREFIX:-}" ] && [ -f "$(dirname "$0")/Cargo.toml" ] && [ "$0" != bash ]; then
+    set -eu
+    prefix=$PREFIX
+    here=$(cd "$(dirname "$0")" && pwd)
+    mkdir -p "$prefix/bin"
+    prefix=$(cd "$prefix" && pwd)
+    cd "$here"
+    target=${CARGO_TARGET_DIR:-target}
+    cargo build --locked --profile fast --target-dir "$target" --no-default-features \
+        -p siderite-plugin-sdk --bin siderite-plugin -p horizon-server --bin horizon-server \
+        -p horizon-prepare --bin horizon-prepare -p horizon-game --bin horizon-client \
+        --features horizon-game/upstream-parallel-mobs
+    for bin in horizon-server horizon-prepare siderite-plugin; do
+        install -m 755 "$target/fast/$bin" "$prefix/bin/$bin"
+    done
+    install -m 755 "$target/fast/horizon-client" "$prefix/bin/horizon-engine"
+    exit 0
+fi
+
 install_deps() {
     local admin=()
     if (( EUID != 0 )); then admin=(sudo); fi
@@ -83,7 +102,8 @@ run_server() {
     set -euo pipefail
     umask 077
     local dir="$HOME/SideriteServer-26.4.1" java_arch src
-    local source_ref="8e1f69a45234835e5b5873284236fc47cf083eb8"
+    # The standalone installer builds the current 26.4.1 main source. A local checkout builds its own source.
+    local source_ref="${SIDERITE_SOURCE_REF:-main}"
     case "$(uname -sm)" in
         "Linux x86_64") java_arch=x64 ;;
         "Linux aarch64") java_arch=aarch64 ;;
@@ -102,12 +122,15 @@ run_server() {
         cd .setup
         exec 9>install.lock
         flock -n 9 || { echo "An installation is already running." >&2; exit 1; }
-        src=$PWD/source
-        mkdir -p "$src"
-        git -C "$src" init -q
-        git -C "$src" fetch --no-tags --depth=1 https://github.com/SideriteMC/Siderite.git "$source_ref"
-        test "$(git -C "$src" rev-parse FETCH_HEAD)" = "$source_ref"
-        git -C "$src" checkout --detach FETCH_HEAD
+        if [[ -n ${SIDERITE_SOURCE:-} ]]; then
+            src=$SIDERITE_SOURCE
+        else
+            src=$PWD/source
+            mkdir -p "$src"
+            git -C "$src" init -q
+            git -C "$src" fetch --no-tags --depth=1 https://github.com/SideriteMC/Siderite.git "$source_ref"
+            git -C "$src" checkout --detach FETCH_HEAD
+        fi
         python3 -c 'import json,sys; sys.exit(json.load(open(sys.argv[1]))["minecraft"]["version"] != "26.4.1")' "$src/research-lock.json"
         prepare_java "$java_arch"
         prepare_assets
@@ -150,6 +173,10 @@ bootstrap() {
         exec </dev/tty
     else
         exec </dev/null
+    fi
+    if [[ -n ${BASH_SOURCE[0]:-} && -f ${BASH_SOURCE[0]} ]]; then
+        export SIDERITE_SOURCE
+        SIDERITE_SOURCE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
     fi
     if (( EUID == 0 )); then
         if ! id siderite >/dev/null 2>&1; then

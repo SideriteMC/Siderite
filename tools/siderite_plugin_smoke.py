@@ -1,6 +1,5 @@
 """Exercise plugin commands, live reload, a real login and optional Rust plugins in a scratch server."""
 import argparse
-import os
 from pathlib import Path
 import queue
 import shutil
@@ -29,9 +28,9 @@ action.reply = "PROBE-ONE"
 
 
 def run(args, game):
-    env = dict(os.environ, HORIZON_LAUNCHER_NO_SELF_UPDATE="1", HORIZON_NO_AUDIO="1")
-    for key in ("HORIZON_HOME", "HORIZON_LAUNCHER_HOME", "XDG_DATA_HOME", "XDG_CONFIG_HOME"):
-        env[key] = tempfile.mkdtemp(dir=game, prefix=key)
+    env = lab.game_env(**{key: tempfile.mkdtemp(dir=game, prefix=key)
+                          for key in ("HORIZON_HOME", "HORIZON_LAUNCHER_HOME",
+                                      "XDG_DATA_HOME", "XDG_CONFIG_HOME")})
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         port = sock.getsockname()[1]

@@ -2,42 +2,11 @@
 
 Choose a TOML file for commands, messages, rewards and region rules. Choose a [Rust plugin](#rust-plugins)
 for state, custom gameplay or direct access to server hooks. Both run on a dedicated Siderite server.
-Players can use the vanilla 26.3 client with the examples below. Java plugin JARs are unsupported.
-
-## Build a server with plugin support
-
-Install Git, [stable Rust](https://rustup.rs/) (1.95 or later) and a JDK 25 with `javac`.
-On Windows, install the Visual Studio C++ build tools and Windows SDK if Rust asks for them.
-Launch your own Minecraft Java Edition 26.3 once and have the matching vanilla server JAR ready.
-Java is used to prepare the files. No Mojang files are distributed.
-
-### Windows 11 setup
-
-From the Siderite checkout, run these commands in PowerShell. The example uses a new server folder in your user directory.
-Replace the JAR path with the location of your 26.3 server JAR.
-
-```powershell
-$server = Join-Path $HOME 'SideriteServer'
-$bin = Join-Path $server 'bin'
-.\install.ps1 -Prefix $server
-& "$bin\horizon-prepare.exe" --prepare --root "$PWD" --server-jar "$HOME\Downloads\server.jar" --output "$server\resources"
-```
-
-Once preparation succeeds, run the setup wizard. Keep account verification on and add your
-Minecraft name to the whitelist.
-
-```powershell
-Set-Location $server
-.\bin\horizon-server.exe init
-```
-
-For a faster development build, add `-Profile fast` to the installer command.
-
-On Linux and macOS, run `PREFIX="$HOME/SideriteServer" sh ./install-legacy.sh` from the checkout.
-Use the same preparation and initialization steps with the binaries under `$HOME/SideriteServer/bin`.
+Players can use the vanilla 26.4.1 client with the examples below. Java plugin JARs are unsupported.
 
 ## First plugin on Windows 11
 
+Build or update Siderite using the [Windows installer](../README.md#windows-11).
 The examples assume the server folder contains `server.toml`, `resources` and `bin`.
 
 1. In PowerShell, open the **server folder** and create the starter.
@@ -223,7 +192,7 @@ for all dimensions. Zero cancels the gain. Negative adjustments are untouched.
 
 ## Rust plugins
 
-Use the source checkout, Python 3.11+ and the [server build prerequisites](#build-a-server-with-plugin-support).
+Use the source checkout, Python 3.11+ and the [server build prerequisites](../README.md#manual-installation).
 The local SDK re-exports the engine API as `siderite_plugin_sdk::api`. The builder links all selected
 crates into one custom engine. **Only build code you trust.** No marketplace, launcher or separate
 published SDK is required.
@@ -285,7 +254,7 @@ events or hold locks across calls into the engine. Resolve player handles again 
 ### Verify a build
 
 From the checkout, run the SDK tests and validate the examples. The last command requires prepared
-26.3 resources and the generated two-plugin bundle. It starts an isolated, loopback-only server with
+26.4.1 resources and the generated two-plugin bundle. It starts an isolated, loopback-only server with
 a fresh world. For the login check, supply `--bots target/fast/horizon-bots.exe` if built.
 
 ```powershell
@@ -294,6 +263,6 @@ cargo run --locked -p siderite-plugin-sdk -- check examples/plugins
 python tools/siderite_plugin_smoke.py --engine .local/custom-bin/horizon-engine.exe --native counter votes
 ```
 
-Pass `--resources` if your prepared resources are outside `.local/horizon-client/26.3`.
+Pass `--resources` if your prepared resources are outside `.local/horizon-client/26.4.1`.
 The [SDK tests](../crates/siderite-plugin-sdk/tests/plugins.rs) also show how to dispatch hooks against
 a fake host without starting the game.
