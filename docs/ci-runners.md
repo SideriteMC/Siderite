@@ -1,5 +1,10 @@
 # CI runners
 
+> **In Siderite**, `.github/workflows/server.yml` tests the plugin SDK and builds the server on GitHub-hosted runners;
+> the `checks` jobs and owned runners described below are Horizon's. Its `build` job is the required check. On a pull
+> request that changes nothing the binaries use (docs, for example), `build` skips its Rust steps and still passes. A
+> new push to a pull request cancels its previous run; pushes to main always build in full.
+
 GitHub gives the organisation 20 hosted jobs at a time, shared by every pull request, every push to main and the
 bots. On 2026-11-03 that pool had 283–351 jobs waiting (median wait 43–55 minutes) for jobs that work 1–18
 minutes, and the bots' two small runners had 327–371 waiting. Since then (the maintainer's decision: "use everything
