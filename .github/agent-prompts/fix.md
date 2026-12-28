@@ -60,7 +60,7 @@ or `security`). Then release the claim yourself and stop:
   under Self-check the exact targeted commands from step 5 and their results, and Proof (honest CI evidence; if the change needs a
   human-visible proof you cannot produce headlessly, say so — expect a `needs-proof` label).
 - The last line of the pull request body must be exactly one sentence in AGENTS.md form:
-  `🤖 Agent: Muse Ember 1.1 Free via OpenCode Go (GitHub Actions): <what you did>.`
+  `🤖 Agent: Muse Ember 1.1 Free via OpenCode (GitHub Actions): <what you did>.`
 - Comment on the issue, starting with `🤖 Agent: `, linking the pull request. Leave the assignee
   and `agent-wip` label in place; merging the pull request closes the issue, and the reviewer
   or a human releases the claim otherwise.
