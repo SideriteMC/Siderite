@@ -1,0 +1,24 @@
+name: Pterodactyl egg
+on:
+  pull_request:
+    paths:
+      - install.sh
+      - packaging/server/siderite-egg.json
+      - packaging/server/siderite-panel-start.sh
+      - tests/test_siderite_pterodactyl.py
+      - .github/workflows/pterodactyl.yml
+  push:
+    branches: [main]
+    paths:
+      - install.sh
+      - packaging/server/siderite-egg.json
+      - packaging/server/siderite-panel-start.sh
+      - tests/test_siderite_pterodactyl.py
+      - .github/workflows/pterodactyl.yml
+jobs:
+  panel-contract:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - name: Validate egg and exercise shell entrypoints
+        run: python3 tests/test_siderite_pterodactyl.py -v

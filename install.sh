@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # With PREFIX, install a checkout for CI and developers. A piped install bootstraps a new server.
+# --panel-install DIRECTORY prepares a payload in a hosting panel without starting it.
 if [ -n "${PREFIX:-}" ] && [ -f "$(dirname "$0")/Cargo.toml" ] && [ "$0" != bash ]; then
     set -eu
     prefix=$PREFIX
@@ -98,6 +99,69 @@ with concurrent.futures.ThreadPoolExecutor(6) as pool:
 PY
 }
 
+prepare_payload() {
+    local dir=$1 src=$2 java_arch=$3
+    python3 -c 'import json,sys; sys.exit(json.load(open(sys.argv[1]))["minecraft"]["version"] != "26.4.1")' "$src/research-lock.json"
+    prepare_java "$java_arch"
+    prepare_assets
+    export RUSTUP_HOME="$PWD/rustup" CARGO_HOME="$PWD/cargo"
+    export PATH="$CARGO_HOME/bin:$PATH"
+    if [[ ! -x "$CARGO_HOME/bin/cargo" ]]; then
+        curl --proto '=https' -fsSL --retry 4 https://sh.rustup.rs -o rustup.sh
+        sh rustup.sh -y --no-modify-path --profile minimal --default-toolchain stable
+    fi
+    echo "Building Siderite. The first build can take a while."
+    export CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS:-2}
+    export CARGO_PROFILE_FAST_INCREMENTAL=false
+    export RUSTFLAGS="${RUSTFLAGS:--C debuginfo=0}"
+    PREFIX="$dir" bash "$src/install.sh"
+    "$dir/bin/horizon-prepare" --prepare --root "$src" --minecraft-dir "$PWD/minecraft" \
+        --server-jar "$PWD/server.jar" --output "$PWD/prepared"
+    test -s prepared/registries.json
+    python3 -c 'import json,sys; sys.exit(json.load(open("prepared/horizon-resources.json"))["minecraft"] != "26.4.1")'
+}
+
+# Hosting panels already provide a service account, a managed working directory
+# and a console. Install the payload only; never start the server or accept the EULA.
+panel_install() (
+    set -euo pipefail
+    umask 022
+    local dir=$1 src java_arch work stage
+    src=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+    case "$(uname -sm)" in
+        "Linux x86_64") java_arch=x64 ;;
+        "Linux aarch64") java_arch=aarch64 ;;
+        *) echo "Requires Linux x86_64 or ARM64." >&2; exit 1 ;;
+    esac
+    mkdir -p "$dir"
+    dir=$(cd "$dir" && pwd)
+    # Wings serializes installs and stops the server before reinstalling.
+    # Do not follow a user-provided symlink for the managed bin directory.
+    [[ ! -L "$dir/bin" ]] || { echo "bin/ must not be a symlink." >&2; exit 1; }
+    install_deps
+    if [[ -e "$dir/resources" || -L "$dir/resources" ]]; then
+        test -s "$dir/resources/registries.json" &&
+            python3 -c 'import json,sys; sys.exit(json.load(open(sys.argv[1]))["minecraft"] != "26.4.1")' "$dir/resources/horizon-resources.json" ||
+            { echo "Existing resources are not prepared for 26.4.1. Back them up and rename resources/ before reinstalling." >&2; exit 1; }
+    fi
+    work=$(mktemp -d)
+    stage=$(mktemp -d "$dir/.siderite-install.XXXXXX")
+    trap 'rm -rf -- "$work" "$stage"' EXIT
+    cd "$work"
+    prepare_payload "$stage" "$src" "$java_arch"
+    # Publish only after the build and preparation succeed. Existing valid
+    # resources can include host-specific changes, so leave them intact.
+    if [[ ! -e "$dir/resources" && ! -L "$dir/resources" ]]; then
+        mv -T prepared "$stage/resources"
+        mv -T "$stage/resources" "$dir/resources"
+    fi
+    mkdir -p "$dir/bin"
+    for bin in horizon-server horizon-engine horizon-prepare siderite-plugin; do
+        mv -fT "$stage/bin/$bin" "$dir/bin/$bin"
+    done
+    echo "Siderite 26.4.1 installed in $dir. Ready for panel startup."
+)
+
 run_server() {
     set -euo pipefail
     umask 077
@@ -131,24 +195,7 @@ run_server() {
             git -C "$src" fetch --no-tags --depth=1 https://github.com/SideriteMC/Siderite.git "$source_ref"
             git -C "$src" checkout --detach FETCH_HEAD
         fi
-        python3 -c 'import json,sys; sys.exit(json.load(open(sys.argv[1]))["minecraft"]["version"] != "26.4.1")' "$src/research-lock.json"
-        prepare_java "$java_arch"
-        prepare_assets
-        export RUSTUP_HOME="$PWD/rustup" CARGO_HOME="$PWD/cargo"
-        export PATH="$CARGO_HOME/bin:$PATH"
-        if [[ ! -x "$CARGO_HOME/bin/cargo" ]]; then
-            curl --proto '=https' -fsSL --retry 4 https://sh.rustup.rs -o rustup.sh
-            sh rustup.sh -y --no-modify-path --profile minimal --default-toolchain stable
-        fi
-        echo "Building Siderite. The first build can take a while."
-        export CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS:-2}
-        export CARGO_PROFILE_FAST_INCREMENTAL=false
-        export RUSTFLAGS="${RUSTFLAGS:--C debuginfo=0}"
-        PREFIX="$dir" bash "$src/install.sh"
-        "$dir/bin/horizon-prepare" --prepare --root "$src" --minecraft-dir "$PWD/minecraft" \
-            --server-jar "$PWD/server.jar" --output "$PWD/prepared"
-        test -s prepared/registries.json
-        python3 -c 'import json,sys; sys.exit(json.load(open("prepared/horizon-resources.json"))["minecraft"] != "26.4.1")'
+        prepare_payload "$dir" "$src" "$java_arch"
         mv -T prepared "$dir/resources"
         cd "$dir"
         touch .siderite-26.4.1
@@ -183,9 +230,14 @@ bootstrap() {
             useradd --system --create-home --home-dir /var/lib/siderite --shell /usr/sbin/nologin siderite
         fi
         if [[ ! -f /var/lib/siderite/SideriteServer-26.4.1/.siderite-26.4.1 ]]; then install_deps; fi
-        exec runuser -u siderite -- bash -c "$(declare -f prepare_java prepare_assets run_server); run_server root"
+        exec runuser -u siderite -- bash -c "$(declare -f prepare_java prepare_assets prepare_payload run_server); run_server root"
     fi
     run_server user
 }
 
-bootstrap
+if [[ ${1:-} == --panel-install ]]; then
+    [[ $# == 2 ]] || { echo "Usage: install.sh --panel-install DIRECTORY" >&2; exit 2; }
+    panel_install "$2"
+else
+    bootstrap
+fi
