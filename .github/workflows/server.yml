@@ -3,17 +3,37 @@ on:
   push:
     branches: [main, minimal-server]
   pull_request:
+# A new push replaces its pull request's run; every push to a branch keeps its own.
+concurrency:
+  group: server-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 jobs:
   build:
     # Match the Linux release floor; -latest can silently bump the required glibc.
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v7
+        with:
+          # The pull request's merge commit and its parents, to diff against the base.
+          fetch-depth: 2
+      # Steps are skipped, not the job: `build` is a required check, and the reviewer waits for it to pass.
+      - name: Decide whether the change needs the builds
+        id: changes
+        run: |
+          if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
+            python3 tools/ci/rust_changes.py --server-artifacts HEAD^1 HEAD | tee -a "$GITHUB_OUTPUT"
+          else
+            echo "required=true" | tee -a "$GITHUB_OUTPUT"
+          fi
       - uses: dtolnay/rust-toolchain@stable
+        if: steps.changes.outputs.required != 'false'
       - uses: Swatinem/rust-cache@v2
+        if: steps.changes.outputs.required != 'false'
       - name: Test server plugins
+        if: steps.changes.outputs.required != 'false'
         run: cargo test --locked -p siderite-plugin-sdk
       - name: Build the server, the headless engine and the preparer
+        if: steps.changes.outputs.required != 'false'
         run: |
           cargo build --release -p horizon-server
           cargo build --release -p horizon-game --no-default-features --features upstream-parallel-mobs --bin horizon-client
@@ -21,10 +41,12 @@ jobs:
           cargo build --locked --release -p siderite-plugin-sdk --bin siderite-plugin
           ./target/release/siderite-plugin check examples/plugins
       - name: Server and headless engine CLIs answer
+        if: steps.changes.outputs.required != 'false'
         run: |
           ./target/release/horizon-server --help
           ./target/release/horizon-client --help
       - name: Package
+        if: steps.changes.outputs.required != 'false'
         run: |
           mkdir -p dist
           cp target/release/horizon-server dist/
@@ -32,6 +54,7 @@ jobs:
           cp target/release/horizon-prepare target/release/siderite-plugin dist/
           tar -czf siderite-server-linux-x86_64.tar.gz -C dist horizon-server horizon-engine siderite-plugin
       - uses: actions/upload-artifact@v7
+        if: steps.changes.outputs.required != 'false'
         with:
           name: siderite-linux-x86_64
           path: |
@@ -42,9 +65,23 @@ jobs:
     runs-on: ubuntu-24.04-arm
     steps:
       - uses: actions/checkout@v7
+        with:
+          # The pull request's merge commit and its parents, to diff against the base.
+          fetch-depth: 2
+      - name: Decide whether the change needs the builds
+        id: changes
+        run: |
+          if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
+            python3 tools/ci/rust_changes.py --server-artifacts HEAD^1 HEAD | tee -a "$GITHUB_OUTPUT"
+          else
+            echo "required=true" | tee -a "$GITHUB_OUTPUT"
+          fi
       - uses: dtolnay/rust-toolchain@stable
+        if: steps.changes.outputs.required != 'false'
       - uses: Swatinem/rust-cache@v2
+        if: steps.changes.outputs.required != 'false'
       - name: Build the server, the headless engine and the preparer
+        if: steps.changes.outputs.required != 'false'
         run: |
           cargo build --release -p horizon-server
           cargo build --release -p horizon-game --no-default-features --features upstream-parallel-mobs --bin horizon-client
@@ -52,10 +89,12 @@ jobs:
           cargo build --locked --release -p siderite-plugin-sdk --bin siderite-plugin
           ./target/release/siderite-plugin check examples/plugins
       - name: Server and headless engine CLIs answer
+        if: steps.changes.outputs.required != 'false'
         run: |
           ./target/release/horizon-server --help
           ./target/release/horizon-client --help
       - name: Package
+        if: steps.changes.outputs.required != 'false'
         run: |
           mkdir -p dist
           cp target/release/horizon-server dist/
@@ -63,6 +102,7 @@ jobs:
           cp target/release/horizon-prepare target/release/siderite-plugin dist/
           tar -czf siderite-server-linux-aarch64.tar.gz -C dist horizon-server horizon-engine siderite-plugin
       - uses: actions/upload-artifact@v7
+        if: steps.changes.outputs.required != 'false'
         with:
           name: siderite-linux-aarch64
           path: |

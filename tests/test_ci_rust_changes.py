@@ -9,7 +9,7 @@ import unittest
 
 from tests.symlinks import symlink_or_skip
 from tools.ci.rust_changes import (
-    EMBEDDED, needs_rust_alone, UNKNOWN_CHANGE, changed_entries, changed_paths, declared_internals, mentions_replaceable, needs_launcher, needs_mod_api, needs_rust, needs_server_build, needs_tooling,
+    EMBEDDED, needs_rust_alone, UNKNOWN_CHANGE, changed_entries, changed_paths, declared_internals, mentions_replaceable, needs_launcher, needs_mod_api, needs_rust, needs_server_artifacts, needs_server_build, needs_tooling,
     needs_windows_wasm_cache, selections,
 )
 
@@ -241,6 +241,17 @@ def rust_embeds():
             if target in tracked:
                 embeds.setdefault(target, set()).add(source)
     return embeds
+
+
+class ServerArtifactsTests(unittest.TestCase):
+    def test_only_changes_that_reach_the_binaries_build_them(self):
+        for path in ("README.md", "docs/hosting.md", "install.sh", "packaging/server/siderite-egg.json",
+                     "tools/server_bench.py", ".github/workflows/agent-fix.yml"):
+            self.assertFalse(needs_server_artifacts([path]), path)
+        for path in ("crates/horizon-server/src/main.rs", "Cargo.lock", ".cargo/config.toml",
+                     "packaging/executable_link.rs", "examples/plugins/welcome/plugin.toml",
+                     "docs/parity/random-chance-seeded.jsonl", ".github/workflows/server.yml"):
+            self.assertTrue(needs_server_artifacts(["README.md", path]), path)
 
 
 class EmbeddedFileTests(unittest.TestCase):
