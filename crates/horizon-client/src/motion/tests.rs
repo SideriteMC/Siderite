@@ -3281,10 +3281,7 @@ fn a_glide_in_lava_travels_like_a_glide() {
         health: &resources.health,
     };
     w.fluid_base_tick().unwrap();
-    assert!(
-        w.player.is_in_lava(),
-        "the scene lava must reach the player"
-    );
+    assert!(w.player.is_in_lava(), "the scene lava must reach the player");
     w.player_travel(Vec3::ZERO).unwrap();
     assert!(w.player.fall_flying);
     // The same bits a_glide_tick_matches_vanilla_to_the_bit expects in air.

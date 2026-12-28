@@ -5,25 +5,32 @@ on:
   pull_request:
 jobs:
   build:
-    runs-on: ubuntu-latest
+    # Match the Linux release floor; -latest can silently bump the required glibc.
+    runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+      - name: Test server plugins
+        run: cargo test --locked -p siderite-plugin-sdk
       - name: Build the server, the headless engine and the preparer
         run: |
           cargo build --release -p horizon-server
           cargo build --release -p horizon-game --no-default-features --features upstream-parallel-mobs --bin horizon-client
           cargo build --release -p horizon-prepare
-      - name: Server CLI answers
-        run: ./target/release/horizon-server --help
+          cargo build --locked --release -p siderite-plugin-sdk --bin siderite-plugin
+          ./target/release/siderite-plugin check examples/plugins
+      - name: Server and headless engine CLIs answer
+        run: |
+          ./target/release/horizon-server --help
+          ./target/release/horizon-client --help
       - name: Package
         run: |
           mkdir -p dist
           cp target/release/horizon-server dist/
           cp target/release/horizon-client dist/horizon-engine
-          cp target/release/horizon-prepare dist/
-          tar -czf siderite-server-linux-x86_64.tar.gz -C dist horizon-server horizon-engine
+          cp target/release/horizon-prepare target/release/siderite-plugin dist/
+          tar -czf siderite-server-linux-x86_64.tar.gz -C dist horizon-server horizon-engine siderite-plugin
       - uses: actions/upload-artifact@v7
         with:
           name: siderite-linux-x86_64
@@ -42,15 +49,19 @@ jobs:
           cargo build --release -p horizon-server
           cargo build --release -p horizon-game --no-default-features --features upstream-parallel-mobs --bin horizon-client
           cargo build --release -p horizon-prepare
-      - name: Server CLI answers
-        run: ./target/release/horizon-server --help
+          cargo build --locked --release -p siderite-plugin-sdk --bin siderite-plugin
+          ./target/release/siderite-plugin check examples/plugins
+      - name: Server and headless engine CLIs answer
+        run: |
+          ./target/release/horizon-server --help
+          ./target/release/horizon-client --help
       - name: Package
         run: |
           mkdir -p dist
           cp target/release/horizon-server dist/
           cp target/release/horizon-client dist/horizon-engine
-          cp target/release/horizon-prepare dist/
-          tar -czf siderite-server-linux-aarch64.tar.gz -C dist horizon-server horizon-engine
+          cp target/release/horizon-prepare target/release/siderite-plugin dist/
+          tar -czf siderite-server-linux-aarch64.tar.gz -C dist horizon-server horizon-engine siderite-plugin
       - uses: actions/upload-artifact@v7
         with:
           name: siderite-linux-aarch64

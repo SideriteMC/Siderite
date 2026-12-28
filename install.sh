@@ -102,8 +102,8 @@ run_server() {
     set -euo pipefail
     umask 077
     local dir="$HOME/SideriteServer-26.4.1" java_arch src
-    # The standalone installer pins a commit. A local checkout builds its own source.
-    local source_ref="siderite-26.4.1"
+    # The standalone installer builds the current 26.4.1 main source. A local checkout builds its own source.
+    local source_ref="${SIDERITE_SOURCE_REF:-main}"
     case "$(uname -sm)" in
         "Linux x86_64") java_arch=x64 ;;
         "Linux aarch64") java_arch=aarch64 ;;

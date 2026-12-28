@@ -1176,7 +1176,9 @@ impl GenerationScan {
             }
         }
         {
-            let mut wanted = Vec::new();
+            // The full scan replaces the previous plan. Refill its existing
+            // allocation instead of building and copying a second full list.
+            self.plan.clear();
             // Each area's square of columns, as one run per row. Players'
             // areas overlap (a server's players often stand together), so
             // the runs of a row are merged and each column is looked at once.
@@ -1208,7 +1210,7 @@ impl GenerationScan {
                     {
                         continue;
                     }
-                    wanted.push((input.ranges.priority(x, z), x, z));
+                    self.plan.push((input.ranges.priority(x, z), x, z));
                 }
             }
             // Forced chunks and their generation neighbourhood: the ring that
@@ -1230,7 +1232,7 @@ impl GenerationScan {
                         {
                             continue;
                         }
-                        wanted.push((input.ranges.priority(x, z), x, z));
+                        self.plan.push((input.ranges.priority(x, z), x, z));
                     }
                 }
             }
@@ -1244,8 +1246,7 @@ impl GenerationScan {
                 band: input.ranges.band,
             };
             self.remember(ranges, input.world);
-            if wanted.is_empty() {
-                self.plan.clear();
+            if self.plan.is_empty() {
                 self.plan_basis = None;
             } else {
                 // A bounded batch may leave candidates behind: the next calls
@@ -1253,13 +1254,11 @@ impl GenerationScan {
                 self.exhausted = false;
                 self.plan_basis = Some(input.decorates);
             }
-            wanted.sort_unstable();
-            wanted.dedup();
-            self.plan.clear();
-            self.plan.extend_from_slice(&wanted);
+            self.plan.sort_unstable();
+            self.plan.dedup();
             self.next = 0;
-            wanted.truncate(capacity - input.generating.len());
-            Some(wanted)
+            let take = self.plan.len().min(capacity - input.generating.len());
+            Some(self.plan[..take].to_vec())
         }
     }
 }
@@ -5938,6 +5937,22 @@ mod tests {
             }
             assert!(scheduled > 200);
         }
+    }
+
+    #[test]
+    fn generation_scan_reuses_plan_when_view_moves() {
+        let mut f = GenerationFixture::new(32, true);
+        let mut gate = GenerationScan::default();
+
+        assert!(f.assert_same(&mut gate, 24));
+        assert!(gate.plan.len() > 24);
+        let ptr = gate.plan.as_ptr();
+        let capacity = gate.plan.capacity();
+
+        f.center = (3, -2);
+        assert!(f.assert_same(&mut gate, 24));
+        assert_eq!(gate.plan.as_ptr(), ptr);
+        assert_eq!(gate.plan.capacity(), capacity);
     }
 
     #[test]

@@ -22,7 +22,7 @@ root or sudo access. You need to own Minecraft Java Edition. **Running this
 command accepts the [Minecraft EULA](https://aka.ms/MinecraftEULA).**
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/SideriteMC/Siderite/linux-install/install.sh | bash
+curl -fsSL https://raw.githubusercontent.com/SideriteMC/Siderite/main/install.sh | bash
 ```
 
 The installer builds the server and downloads the required Minecraft 26.4.1
@@ -52,7 +52,7 @@ special launcher or client mod.
   backup. [Known gameplay and compatibility gaps](KNOWN-GAPS.md) include differences from vanilla.
 - **Customize the server.** Drop [TOML plugins](examples/plugins/) into `plugins/` for commands,
   chat, rewards, timers and build rules. For custom logic, use the [Rust SDK](docs/plugins.md#rust-plugins).
-  Paper, Bukkit and Spigot JARs cannot run here.
+  Browse the [Siderite plugin catalog](https://sideritemc.github.io/Plugins/) or [submit a plugin](https://sideritemc.github.io/Plugins/#submit). Paper, Bukkit and Spigot JARs cannot run here.
 
 ## Manual installation
 
@@ -68,7 +68,7 @@ Run these commands in PowerShell. The example uses a new server folder in your u
 Replace the JAR path with the location of your 26.4.1 server JAR.
 
 ```powershell
-git clone --branch siderite-26.4.1 https://github.com/SideriteMC/Siderite.git
+git clone --branch main https://github.com/SideriteMC/Siderite.git
 Set-Location Siderite
 $server = Join-Path $HOME 'SideriteServer'
 $bin = Join-Path $server 'bin'
@@ -121,7 +121,7 @@ for tracking valuables, tracing a stack and holding a suspicious item for review
 Run from a terminal with a C/C++ toolchain installed. Replace the server JAR path as needed.
 
 ```sh
-git clone --branch siderite-26.4.1 https://github.com/SideriteMC/Siderite.git
+git clone --branch main https://github.com/SideriteMC/Siderite.git
 cd Siderite
 server="$HOME/SideriteServer"
 PREFIX="$server" bash ./install.sh

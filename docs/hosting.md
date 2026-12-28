@@ -1,9 +1,19 @@
 # Host a server
 
-`horizon-server` hosts a Minecraft Java Edition 26.3 server with Horizon's own game as the engine: one native
-program, no Java, one settings file, a command line, and a web panel. Vanilla 26.3 clients and Horizon clients
+`horizon-server` hosts a Minecraft Java Edition 26.4.1 server with Horizon's own game as the engine: one native
+program, no Java, one settings file, a command line, and a web panel. Vanilla 26.4.1 clients and Horizon clients
 can join it. This page covers what works on `main` today and says plainly what doesn't yet. The design and the
 plan are in [server.md](server.md).
+
+## Siderite server plugins
+
+Browse the [plugin library](https://sideritemc.github.io/Plugins/) for TOML rules and native Rust plugins.
+The catalog targets Siderite API 1; the 26.4.1 source build and installer include the plugin SDK.
+Check your build before installing. Read the source first. A TOML plugin can run commands as the console,
+and native code runs with the server account's privileges.
+
+[Submit a plugin](https://sideritemc.github.io/Plugins/#submit) through a pull request in
+[SideriteMC/Plugins](https://github.com/SideriteMC/Plugins/blob/main/CONTRIBUTING.md).
 
 ## Before you start
 
@@ -74,9 +84,9 @@ from there too.
 
 ## 2. Prepare the game files
 
-Horizon reads Minecraft's data from your own copy of the game. You need Minecraft Java Edition 26.3, played
-once from the official launcher on this computer, a Java 25 runtime, and the 26.3 `server.jar`: it's the
-`downloads.server.url` in your launcher's `versions/26.3/26.3.json`. Then:
+Horizon reads Minecraft's data from your own copy of the game. You need Minecraft Java Edition 26.4.1, played
+once from the official launcher on this computer, a Java 25 runtime, and the 26.4.1 `server.jar`: it's the
+`downloads.server.url` in your launcher's `versions/26.4.1/26.4.1.json`. Then:
 
 ```sh
 horizon-prepare --prepare --server-jar /path/to/server.jar
@@ -86,9 +96,9 @@ Add `--minecraft-dir PATH` if your launcher keeps the game elsewhere. The prepar
 `game-files`, which updates keep.
 
 **On a headless machine** (a VPS, a home server), prepare on your own computer instead, with the launcher or
-`horizon-prepare`, and copy the prepared `26.3` folder to the server with `horizon-server import-resources DIR` (it checks the
+`horizon-prepare`, and copy the prepared `26.4.1` folder to the server with `horizon-server import-resources DIR` (it checks the
 folder and its version first), or by hand: into
-`~/.local/share/horizon/game-files/horizon-client/26.3`, or into `resources/` in the server folder, or anywhere
+`~/.local/share/horizon/game-files/horizon-client/26.4.1`, or into `resources/` in the server folder, or anywhere
 `[engine] resources` in `server.toml` names. A folder copied this way needs release v2026.10.17.07 or
 newer: older ones don't keep `registries.json` and `commands.json` with the prepared files, and the
 server then stops with "registries.json not found next to the resources". Prepare again with a newer release.
@@ -827,7 +837,7 @@ folder alone.
 The egg installs the server build of the current Nightly (nothing of Mojang's) and runs `horizon-server`
 through `packaging/server/panel-start.sh`: the first start writes `server.toml` from the panel's settings, and the
 port always follows the panel's allocation. Prepare the game files on your own computer (section 2) and upload the
-prepared `26.3` folder's contents to `resources/` in the server's files. Set the EULA setting to true before the
+prepared `26.4.1` folder's contents to `resources/` in the server's files. Set the EULA setting to true before the
 first start: until then the server stops and says why. The settings (world, seed, whitelist, players, operator,
 online mode) are read on the first start; afterwards edit `server.toml`. The panel's Stop sends `stop`, which saves
 the world first.
@@ -854,7 +864,7 @@ docker build -f packaging/server/Dockerfile -t horizon-server .
 
 docker run -d --name horizon -p 25565:25565 --stop-timeout 180 \
   -v horizon-data:/data \
-  -v /path/to/26.3:/opt/horizon/.local/horizon-client/26.3:ro \
+  -v /path/to/26.4.1:/opt/horizon/.local/horizon-client/26.4.1:ro \
   -e HORIZON_EULA=true -e HORIZON_WHITELIST=true -e HORIZON_PLAYERS=Alex,Steve -e HORIZON_OP=Alex \
   horizon-server
 ```
