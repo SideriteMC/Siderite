@@ -66,6 +66,8 @@ RELEASES = {
     "1.21.11": (None, True, False, [], "", False),
     "26.1.2": (None, True, False, [], "", False),
     "26.2": (None, True, False, [], "", False),
+    "26.3": (None, True, False, [], "", False),
+    "26.4": (None, True, False, [], "", False),
 }
 
 
