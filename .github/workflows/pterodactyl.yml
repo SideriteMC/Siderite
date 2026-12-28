@@ -17,8 +17,8 @@ on:
       - .github/workflows/pterodactyl.yml
 jobs:
   panel-contract:
-    runs-on: ubuntu-24.04
+    runs-on: blacksmith-4vcpu-ubuntu-2404
     steps:
-      - uses: actions/checkout@v7
+      - uses: useblacksmith/checkout@v1
       - name: Validate egg and exercise shell entrypoints
         run: python3 tests/test_siderite_pterodactyl.py -v
