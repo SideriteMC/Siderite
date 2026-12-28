@@ -8,6 +8,7 @@
 </p>
 <p align="center">
   <a href="#linux-quick-start">Linux quick start</a> ·
+  <a href="#pterodactyl">Pterodactyl</a> ·
   <a href="#windows-11">Windows 11</a> ·
   <a href="#linux-and-macos">Linux and macOS</a> ·
   <a href="BENCHMARKS.md">Benchmarks</a> ·
@@ -36,6 +37,15 @@ Your server lives in `~/SideriteServer-26.4.1`, or in
 `/var/lib/siderite/SideriteServer-26.4.1` under the dedicated `siderite`
 account if you installed as root. Older installations stay separate. Back up
 an old world before opening a copy on 26.4.1. Do not copy old resources.
+
+## Pterodactyl
+
+Download the [Siderite 26.4.1 egg](https://raw.githubusercontent.com/SideriteMC/Siderite/main/packaging/server/siderite-egg.json)
+and import it in your panel's **Admin → Nests → Import Egg**. Create a server with the egg, wait
+for the automatic source build and resource preparation, accept the Minecraft EULA in Startup
+if you agree, then start the server. No resource upload or Java server JAR is required.
+See [hosting panel setup](docs/hosting.md#siderite-pterodactyl-egg) for requirements, plugins
+and reinstall behavior.
 
 ## Features
 

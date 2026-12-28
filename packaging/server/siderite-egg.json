@@ -1,0 +1,102 @@
+{
+    "_comment": "SideriteMC native server egg. Import in Pterodactyl; do not edit the install script unless you are administering the node.",
+    "meta": {
+        "version": "PTDL_v2",
+        "update_url": null
+    },
+    "exported_at": "2026-12-28T00:00:00+00:00",
+    "name": "Siderite (Minecraft Java 26.4.1)",
+    "author": "CocofireHD@users.noreply.github.com",
+    "description": "Siderite 26.4.1 is a native Rust Minecraft Java dedicated server. Builds the SideriteMC source and prepares matching resources during installation. Java is needed only for preparation. Includes the native plugin SDK CLI. Linux x86_64/ARM64.",
+    "features": [],
+    "docker_images": {
+        "Debian": "ghcr.io/ptero-eggs/yolks:debian"
+    },
+    "file_denylist": [],
+    "startup": "bash ./siderite-start.sh",
+    "config": {
+        "files": "{}",
+        "startup": "{\n    \"done\": \")! For help, type \"\n}",
+        "logs": "{}",
+        "stop": "stop"
+    },
+    "scripts": {
+        "installation": {
+            "script": "#!/bin/bash\n# Runs in Pterodactyl's installation container, not the runtime container.\nset -euo pipefail\numask 022\nDIR=/mnt/server\nexport DEBIAN_FRONTEND=noninteractive\napt-get update\napt-get install -y --no-install-recommends ca-certificates git\nwork=$(mktemp -d)\ntrap 'rm -rf -- \"$work\"' EXIT\ngit clone --depth 1 --branch main --single-branch https://github.com/SideriteMC/Siderite.git \"$work/source\"\n# The checkout's installer pins Minecraft 26.4.1 and validates its downloads.\n# Compile outside the mounted game directory. Do not initialize or start a world.\nbash \"$work/source/install.sh\" --panel-install \"$DIR\"\n# Replace the managed startup script, never write through an existing symlink.\ninstall -m 755 \"$work/source/packaging/server/siderite-panel-start.sh\" \"$work/siderite-start.sh\"\nmv -fT \"$work/siderite-start.sh\" \"$DIR/siderite-start.sh\"\necho \"Installation complete. Accept the Minecraft EULA in Startup before first launch.\"\n",
+            "container": "debian:bookworm-slim",
+            "entrypoint": "bash"
+        }
+    },
+    "variables": [
+        {
+            "name": "Accept the Minecraft EULA",
+            "description": "true accepts the Minecraft EULA for this server. The first start fails until it is true.",
+            "env_variable": "HORIZON_EULA",
+            "default_value": "false",
+            "user_viewable": true,
+            "user_editable": true,
+            "rules": "required|string|in:true,false",
+            "field_type": "text"
+        },
+        {
+            "name": "World name",
+            "description": "The world's folder name. Read on the first start only.",
+            "env_variable": "HORIZON_WORLD",
+            "default_value": "world",
+            "user_viewable": true,
+            "user_editable": true,
+            "rules": "nullable|string|max:64",
+            "field_type": "text"
+        },
+        {
+            "name": "World seed",
+            "description": "The world's seed; empty picks a random one. Read on the first start only.",
+            "env_variable": "HORIZON_SEED",
+            "default_value": "",
+            "user_viewable": true,
+            "user_editable": true,
+            "rules": "nullable|string|max:64",
+            "field_type": "text"
+        },
+        {
+            "name": "Whitelist",
+            "description": "true enables the whitelist. Set this before the first start; afterwards edit server.toml.",
+            "env_variable": "HORIZON_WHITELIST",
+            "default_value": "false",
+            "user_viewable": true,
+            "user_editable": true,
+            "rules": "required|string|in:true,false",
+            "field_type": "text"
+        },
+        {
+            "name": "Whitelisted players",
+            "description": "Names separated by commas, added to the whitelist. Read on the first start only.",
+            "env_variable": "HORIZON_PLAYERS",
+            "default_value": "",
+            "user_viewable": true,
+            "user_editable": true,
+            "rules": "nullable|string|max:512",
+            "field_type": "text"
+        },
+        {
+            "name": "Operator",
+            "description": "A player to make an operator. Read on the first start only.",
+            "env_variable": "HORIZON_OP",
+            "default_value": "",
+            "user_viewable": true,
+            "user_editable": true,
+            "rules": "nullable|string|max:16",
+            "field_type": "text"
+        },
+        {
+            "name": "Online mode",
+            "description": "true checks players' Minecraft accounts, as vanilla's online mode does (docs/hosting.md). Read on the first start only.",
+            "env_variable": "HORIZON_ONLINE",
+            "default_value": "true",
+            "user_viewable": true,
+            "user_editable": true,
+            "rules": "required|string|in:true,false",
+            "field_type": "text"
+        }
+    ]
+}

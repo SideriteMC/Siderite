@@ -834,17 +834,44 @@ folder alone.
 
 ## Hosting panels (Pterodactyl, AMP)
 
-The egg installs the server build of the current Nightly (nothing of Mojang's) and runs `horizon-server`
-through `packaging/server/panel-start.sh`: the first start writes `server.toml` from the panel's settings, and the
-port always follows the panel's allocation. Prepare the game files on your own computer (section 2) and upload the
-prepared `26.4.1` folder's contents to `resources/` in the server's files. Set the EULA setting to true before the
-first start: until then the server stops and says why. The settings (world, seed, whitelist, players, operator,
-online mode) are read on the first start; afterwards edit `server.toml`. The panel's Stop sends `stop`, which saves
-the world first.
+### Siderite Pterodactyl egg
 
-Import `packaging/server/pterodactyl-egg.json` under Nests. Its Docker image is
-`ghcr.io/ptero-eggs/yolks:debian`. The `HORIZON_VERSION` variable picks the release to install (`nightly`, or a tag);
-it is read at install and reinstall.
+1. Download [siderite-egg.json](../packaging/server/siderite-egg.json) (save the raw JSON file).
+2. In the Pterodactyl admin panel, open **Nests → Import Egg** and select a Minecraft nest.
+3. Create a server using **Siderite (Minecraft Java 26.4.1)** and assign its primary TCP port.
+   Leave the default Docker image and startup command unchanged.
+4. Own Minecraft Java Edition, read the [Minecraft EULA](https://aka.ms/MinecraftEULA), and set
+   **Accept the Minecraft EULA** to `true` in Startup if you agree. Online mode defaults to
+   `true`; enable the optional whitelist and add your account if you want a private server.
+5. Wait for installation to finish, then press Start. When the console shows `Done`, join with
+   Minecraft Java Edition **26.4.1** using the allocated address and port.
+
+The egg builds the current 26.4.1 Siderite main source, downloads the pinned game files directly
+from Mojang (with checksums), and prepares resources with JDK 25 in the disposable installer
+container. The running server is native Rust; no JVM or Java server JAR is needed at runtime.
+The installation requires network access to GitHub, Rust/crates.io, Adoptium and Mojang.
+Allow substantial temporary disk space and time for a source build (potentially tens of minutes
+or more); this is not a prebuilt-binary installer. Linux x86_64 and ARM64 are supported by the
+build path, using a Debian Bookworm installer and the Debian Pterodactyl runtime image.
+
+Everything the server needs at runtime is in the server volume: `bin/` (including
+`siderite-plugin`), `resources/`, and `siderite-start.sh`. The first start initializes
+`server.toml`, using the startup variables for world, seed, whitelist and online mode. The primary
+allocation always overrides the server port; edit other settings in `server.toml` after the first
+start. The panel's Stop sends `stop` to the supervisor, saving the world before exiting.
+Install [data plugins](plugins.md) in `plugins/` via the file manager and reload with
+`splugins reload`. Native SDK plugins must be built into an engine bundle on a build machine;
+arbitrary plugin JARs are not supported.
+
+Stop and back up your server before reinstalling. Reinstall rebuilds the native binaries and
+updates the startup script without overwriting worlds, plugins, `server.toml`, or existing valid
+26.4.1 resources. If you need to regenerate resources, back them up, rename/delete the old
+`resources/` folder, and reinstall. Older or invalid resources are refused rather than silently
+overwritten. The install script is separate from the normal host installer: it does not create a
+system user, initialize the world, or accept the EULA on your behalf.
+
+The older `pterodactyl-egg.json` and `pterodactyl-egg-standalone.json` are inherited
+Horizon templates, not supported Siderite installation paths.
 
 **AMP** (CubeCoders): `packaging/server/amp/` is a template for AMP's generic module, the same setup with AMP's
 words. Its update runs the egg's install script (the release named by "Horizon release", checked against its
