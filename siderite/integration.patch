@@ -122,6 +122,124 @@ index 0b8b9931..d9d2fd2c 100644
  #[derive(Clone)]
  struct Segment {
      generation: u64,
+diff --git a/crates/horizon-bots/src/build.rs b/crates/horizon-bots/src/build.rs
+index fcd4ceea..3cf9e2d5 100644
+--- a/crates/horizon-bots/src/build.rs
++++ b/crates/horizon-bots/src/build.rs
+@@ -19,10 +19,12 @@ use std::{
+     time::{SystemTime, UNIX_EPOCH},
+ };
+ 
+-/// Item ids of the pinned version (26.3's item registry).
++/// Fallback for standalone runs. Siderite's benchmark supplies the prepared registry.
+ const STONE: i32 = 1;
+-const COBBLESTONE: i32 = 62;
+-const CHEST: i32 = 404;
++const COBBLESTONE: i32 = 74;
++const CHEST: i32 = 416;
++
++pub(super) mod siderite;
+ /// Blocks between two bots' spots: a floor is 5 blocks across, so no two bots' blocks touch.
+ const SPACING: f64 = 8.0;
+ /// The floor under the bot: x from -2 to 0 and z from -2 to 2 of its block. The chest is at x + 2.
+@@ -292,7 +294,7 @@ impl Builder {
+             watched.extend((0..CELLS).map(cell).chain([chest]).map(|p| (p, 0)));
+             drop(watched);
+             self.schedule.filled = [false; CELLS];
+-            for (slot, item) in [(36, STONE), (37, CHEST), (38, COBBLESTONE)] {
++            for (slot, item) in siderite::building_slots() {
+                 out.push(
+                     Serverbound::SetCreativeModeSlot(play::SetCreativeModeSlot {
+                         slot,
+diff --git a/crates/horizon-bots/src/main.rs b/crates/horizon-bots/src/main.rs
+index 243efe9f..df886440 100644
+--- a/crates/horizon-bots/src/main.rs
++++ b/crates/horizon-bots/src/main.rs
+@@ -1866,6 +1866,9 @@ fn run_session(
+     let mut crits = Crits::default();
+     let mut builder = (behaviour == Behaviour::Build)
+         .then(|| build::Builder::new(o.build, o.seed, index, o.bots, &name));
++    let mut reminder = (builder.is_some()
++        && std::env::var_os("SIDERITE_BOT_IDLE_REMINDER").is_some())
++    .then(build::siderite::PositionReminder::default);
+     let heading = random.unit() * std::f64::consts::TAU;
+     let mut explored = 0.0_f64;
+     let mut target = pos;
+@@ -1880,6 +1883,9 @@ fn run_session(
+         // A teleport from the server wins over where the bot thought it was. One that moved it far makes where
+         // it landed the walk's centre, and its target, so the bot walks around there.
+         if let Some(at) = lock(&bot.teleport).take() {
++            if let Some(state) = &mut reminder {
++                *state = Default::default();
++            }
+             if bot.relogged.swap(false, Ordering::SeqCst) {
+                 if !o.no_loaded {
+                     send(raw(sb::PLAYER_LOADED, |_| {}));
+@@ -2184,22 +2190,28 @@ fn run_session(
+             }
+         }
+         *lock(&bot.sent) = Some(pos);
+-        let ok = send(
+-            play::Serverbound::MovePlayerPos(play::MovePlayerPos {
+-                x: pos[0],
+-                y: pos[1],
+-                z: pos[2],
+-                // Fight bots stand on the ground (but in a --crits jump); the others fly.
+-                flags: u8::from(
+-                    (matches!(
+-                        behaviour,
+-                        Behaviour::Fight | Behaviour::Stand | Behaviour::Roam | Behaviour::Survive
+-                    ) && !crits.airborne())
+-                        || o.ground,
+-                ),
+-            })
+-            .encode(),
+-        ) && send(raw(sb::CLIENT_TICK_END, |_| {}));
++        let report = reminder.as_mut().is_none_or(|r| r.due(pos));
++        let ok = (!report
++            || send(
++                play::Serverbound::MovePlayerPos(play::MovePlayerPos {
++                    x: pos[0],
++                    y: pos[1],
++                    z: pos[2],
++                    // Fight bots stand on the ground (but in a --crits jump); the others fly.
++                    flags: u8::from(
++                        (matches!(
++                            behaviour,
++                            Behaviour::Fight
++                                | Behaviour::Stand
++                                | Behaviour::Roam
++                                | Behaviour::Survive
++                        ) && !crits.airborne())
++                            || o.ground,
++                    ),
++                })
++                .encode(),
++            ))
++            && send(raw(sb::CLIENT_TICK_END, |_| {}));
+         if ok && survival_move {
+             lock(bot.survival.as_ref().unwrap()).counts.sent[survive::Action::Move as usize] += 1;
+         }
+@@ -2336,6 +2348,9 @@ fn main() {
+         thread::spawn(move || {
+             let mut handles = Vec::new();
+             for (i, bot) in bots.iter().enumerate() {
++                if STOPPED.load(Ordering::SeqCst) {
++                    break;
++                }
+                 let (o2, bot, until) = (o.clone(), bot.clone(), until.clone());
+                 let (behaviour, uuids) = (behaviour_of(&o.behaviour, i), bot_uuids.clone());
+                 handles.push(thread::spawn(move || {
+@@ -2395,6 +2410,9 @@ fn main() {
+                 "waited_ticks": total(|b| &b.waited),
+                 "attacks": total(|b| &b.attacks),
+                 "block_changes": total(|b| &b.build.block_changes),
++                "changes_by_builder": (o.behaviour == "build").then(|| {
++                    bots.iter().map(|b| b.build.block_changes.load(Ordering::Relaxed)).collect::<Vec<_>>()
++                }),
+                 // Bots whose far plan is done: every tile asked for and answered.
+                 // Bots that hold their whole view (the chunks round them out to the view distance less one).
+                 "ready": bots.iter().filter(|b| b.ready.load(Ordering::Relaxed)).count(),
 diff --git a/crates/horizon-client-render/src/streaming.rs b/crates/horizon-client-render/src/streaming.rs
 index 11ac43eb..401ec435 100644
 --- a/crates/horizon-client-render/src/streaming.rs
@@ -359,6 +477,47 @@ index 11ac43eb..401ec435 100644
              return;
          }
          if let Some(done) = self.shared.done.recv_timeout(timeout) {
+diff --git a/crates/horizon-client-render/src/world/modified.rs b/crates/horizon-client-render/src/world/modified.rs
+index 1bf4e80b..dd294467 100644
+--- a/crates/horizon-client-render/src/world/modified.rs
++++ b/crates/horizon-client-render/src/world/modified.rs
+@@ -141,9 +141,22 @@ impl ModifiedChunks {
+     pub fn save_eagerly(
+         &mut self,
+         now: Instant,
+-        mut available: impl FnMut() -> bool,
++        available: impl FnMut() -> bool,
+         mut loaded: impl FnMut(Key) -> bool,
+         mut save: impl FnMut(Key) -> bool,
++    ) {
++        self.save_eagerly_in(&mut (), now, available, |_, k| loaded(k), |_, k| save(k));
++    }
++
++    /// Share a world between the load check and snapshot without copying
++    /// every dirty key before checking the tick deadline.
++    pub fn save_eagerly_in<W>(
++        &mut self,
++        world: &mut W,
++        now: Instant,
++        mut available: impl FnMut() -> bool,
++        mut loaded: impl FnMut(&W, Key) -> bool,
++        mut save: impl FnMut(&mut W, Key) -> bool,
+     ) {
+         self.wake_due(now);
+         self.compact_heap_if_bloated();
+@@ -154,10 +167,10 @@ impl ModifiedChunks {
+             if saved == 20 || !available() {
+                 break;
+             }
+-            if !loaded(key) || !self.dirty.contains(&key) {
++            if !self.dirty.contains(&key) || !loaded(world, key) {
+                 remove.push((sequence, key));
+             } else if self.next_save.get(&key).is_none_or(|&at| now >= at) {
+-                if save(key) {
++                if save(world, key) {
+                     self.dirty.remove(&key);
+                     self.next_save.insert(key, now + COOLDOWN);
+                     remove.push((sequence, key));
 diff --git a/crates/horizon-client/assets/horizon/lang/en_us.json b/crates/horizon-client/assets/horizon/lang/en_us.json
 index c30b8efa..baf1c943 100644
 --- a/crates/horizon-client/assets/horizon/lang/en_us.json
@@ -423,7 +582,7 @@ index 4fa1c07d..dfee4f35 100644
              let end = self.now_ns() + took;
              self.manager.end_tick_work(end);
 diff --git a/crates/horizon-client/src/game.rs b/crates/horizon-client/src/game.rs
-index 01485575..56ba22d7 100644
+index 01485575..40989626 100644
 --- a/crates/horizon-client/src/game.rs
 +++ b/crates/horizon-client/src/game.rs
 @@ -1828,6 +1828,7 @@ struct Game<'a> {
@@ -434,7 +593,67 @@ index 01485575..56ba22d7 100644
      applied_modifiers: Vec<(String, String)>,
      /// `apply_equipment` has run for the player in place: its equipment
      /// modifiers (an empty set included, e.g. only a broken stack worn) are
-@@ -12660,6 +12661,7 @@ impl<'a> Game<'a> {
+@@ -8812,11 +8813,6 @@ impl Game<'_> {
+         let abandoned = self.regions.abandoned.clone();
+         let mut modified = std::mem::take(&mut self.world.modified);
+         let save = Arc::clone(&self.save);
+-        let loaded: horizon_client::fast_hash::FxHashSet<_> = modified
+-            .iter()
+-            .copied()
+-            .filter(|key| self.world.chunks.contains_key(key))
+-            .collect();
+         let provenance_sink = self
+             .provenance_on()
+             .then(|| {
+@@ -8825,14 +8821,15 @@ impl Game<'_> {
+                     .and_then(|host| host.hub.provenance().map(|sink| (sink, host.hub.ticks)))
+             })
+             .flatten();
+-        modified.save_eagerly(
++        modified.save_eagerly_in(
++            self,
+             Instant::now(),
+             || Instant::now() < deadline && save.active_chunk_writes() < 128,
+-            |key| loaded.contains(&key),
+-            |key| {
++            |game, key| game.world.chunks.contains_key(&key),
++            |game, key| {
+                 // `saveChunkIfNeeded` saves only a LevelChunk, so a lit one; a
+                 // column still waiting for its light keeps its queue entry.
+-                if self.world.chunks.get(&key).is_none_or(|c| !c.lit) {
++                if game.world.chunks.get(&key).is_none_or(|c| !c.lit) {
+                     return false;
+                 }
+                 // Stamp and snapshot provenance before `with_entities` captures the chunk for disk,
+@@ -8840,7 +8837,7 @@ impl Game<'_> {
+                 // chunk so a queued or failed write cannot seal the ledger ahead of disk.
+                 let on_persisted: Option<Box<dyn FnOnce() + Send>> =
+                     provenance_sink.as_ref().and_then(|(sink, tick)| {
+-                        let census = self.collect_chunk_provenance([key])?;
++                        let census = game.collect_chunk_provenance([key])?;
+                         if census.is_empty() {
+                             return None;
+                         }
+@@ -8857,14 +8854,14 @@ impl Game<'_> {
+                             }
+                         }) as Box<dyn FnOnce() + Send>)
+                     });
+-                let Some(chunk) = self.world.chunks.get(&key) else {
++                let Some(chunk) = game.world.chunks.get(&key) else {
+                     return false;
+                 };
+-                let chunks = self.with_entities([chunk]);
++                let chunks = game.with_entities([chunk]);
+                 match save.save_later_with_poi_claims_on_persisted(
+                     &chunks,
+-                    self.pack.assets.registry,
+-                    world_biomes!(self),
++                    game.pack.assets.registry,
++                    world_biomes!(game),
+                     abandoned.as_deref(),
+                     Some(poi_claims.clone()),
+                     on_persisted,
+@@ -12660,6 +12657,7 @@ impl<'a> Game<'a> {
              // `computeNextAutosaveInterval` at the clock's 20 ticks a second.
              ticks_until_autosave: 6000,
              autosave_failures: 0,
@@ -830,11 +1049,120 @@ index 2c9a78e3..40e04eb8 100644
          let mut events = std::mem::take(&mut self.creatures.event_buf);
          events.clear();
          let passenger_objects = self.retained_passenger_snapshot(uuid);
+diff --git a/crates/horizon-client/src/game/mobs/natural_spawning.rs b/crates/horizon-client/src/game/mobs/natural_spawning.rs
+index b5a59e27..8e8abe08 100644
+--- a/crates/horizon-client/src/game/mobs/natural_spawning.rs
++++ b/crates/horizon-client/src/game/mobs/natural_spawning.rs
+@@ -182,6 +182,7 @@ pub(super) struct SpawnScratch {
+     /// `DistanceManager.naturalSpawnChunkCounter`: the chunks within 8 of a
+     /// player's chunk, in the order `getSpawnCandidateChunks` hands them out.
+     tracker: SpawnChunkTracker,
++    present: horizon_client::fast_hash::FxHashSet<u128>,
+     /// Each player's chunk at the last pass.
+     chunks: Vec<(i32, i32)>,
+     /// The distinct chunks of `chunks`, in order of their first player.
+@@ -276,8 +277,15 @@ impl SpawnScratch {
+             self.tracker
+                 .place(p.uuid, [x, p.position.y.floor() as i32 >> 4, z]);
+         }
+-        self.tracker
+-            .retain(|id| players.iter().any(|p| p.uuid == id));
++        if players.len() <= 16 {
++            self.tracker
++                .retain(|id| players.iter().any(|p| p.uuid == id));
++        } else {
++            // Check departures once per tracked UUID, without a roster walk per player.
++            self.present.clear();
++            self.present.extend(players.iter().map(|p| p.uuid));
++            self.tracker.retain(|id| self.present.contains(&id));
++        }
+         self.tracker.run_updates();
+     }
+     /// Whether `p` stands inside chunk `c` (a NaN or saturated position does
+diff --git a/crates/horizon-client/src/game/network/lan/mod.rs b/crates/horizon-client/src/game/network/lan/mod.rs
+index f538fd98..d8bf217a 100644
+--- a/crates/horizon-client/src/game/network/lan/mod.rs
++++ b/crates/horizon-client/src/game/network/lan/mod.rs
+@@ -2676,6 +2676,7 @@ impl Game<'_> {
+         self.lan = Some(host);
+         // Joins held on a spawn search place before this batch's events.
+         self.resume_pending_spawns();
++        let _batch = super::lan_actions::PacketBatch::enter();
+         let mut timings = EventTimings::new(horizon_client::spans::NOTE_MS);
+         let mut kinds = KindTotals::default();
+         while let Some(event) = self.lan.as_mut().and_then(|host| host.events.pop_front()) {
+@@ -3411,6 +3412,9 @@ impl Game<'_> {
+         // drops remain absent from the snapshot until the following tick.
+         if !paused {
+             horizon_client::spans::time("lan_guests", || self.tick_guests());
++            if self.regions.worker {
++                super::region_profile::detail_lap(super::region_profile::Phase::Guests);
++            }
+             // The vehicles the guests just moved enter their portals now.
+             let Some(host) = self.lan.as_ref() else {
+                 return;
+diff --git a/crates/horizon-client/src/game/network/lan_actions/guest_body.rs b/crates/horizon-client/src/game/network/lan_actions/guest_body.rs
+index 5b237ffa..999d96cd 100644
+--- a/crates/horizon-client/src/game/network/lan_actions/guest_body.rs
++++ b/crates/horizon-client/src/game/network/lan_actions/guest_body.rs
+@@ -137,14 +137,28 @@ impl Game<'_> {
+         let Some(host) = self.lan.as_mut() else {
+             return;
+         };
+-        let fell = host
+-            .hub
+-            .guest(conn)
+-            .and_then(|g| g.moves.last().map(|m| m.delta()[1]))
+-            .unwrap_or(0.0);
++        let Some(guest) = host.hub.guest(conn) else {
++            return;
++        };
++        let fell = guest.moves.last().map_or(0.0, |m| m.delta()[1]);
++        if guest.lava_jump && guest.can_request_lava_glide() {
++            self.lan_start_gliding(conn);
++        }
+         self.guest_glide_tick(conn, fell);
+-        let Some((moves, from_ground, bursts)) = self.lan.as_mut().and_then(|host| {
+-            host.hub.update_guest(conn, |g| {
++        let Some(host) = self.lan.as_mut() else {
++            return;
++        };
++        let Some(index) = host.hub.guests.connection_index(conn) else {
++            return;
++        };
++        // A tick end does not imply a position packet. An empty queue needs
++        // neither an edit to the indexed guest nor a collision-cache refresh.
++        let g = &host.hub.guests[index];
++        let (moves, from_ground, bursts) = if g.moves.is_empty() && g.bursts_after_moves.is_empty()
++        {
++            (Vec::new(), g.on_ground, Vec::new())
++        } else {
++            host.hub.guests.update_nameless(index, |g| {
+                 let moves = std::mem::take(&mut g.moves);
+                 let from_ground = if moves.is_empty() {
+                     g.on_ground
+@@ -154,13 +168,12 @@ impl Game<'_> {
+                 let bursts = std::mem::take(&mut g.bursts_after_moves);
+                 (moves, from_ground, bursts)
+             })
+-        }) else {
+-            return;
+         };
+-        let g = self.lan.as_ref().unwrap().hub.guest(conn).unwrap();
++        let g = &host.hub.guests[index];
+         // Each move the player sent put it somewhere (`handleMovePlayer`'s `setPos`).
+         let (id, end) = (g.entity_id as u32, g.position);
+-        let vanished = self.staff_vanished(g.uuid);
++        let uuid = g.uuid;
++        let vanished = self.staff_vanished(uuid);
+         self.entity_section_walked(id, end, moves.iter().map(|m| m.delta()));
+         let hub = &self.lan.as_ref().unwrap().hub;
+         let g = hub.guest(conn).unwrap();
 diff --git a/crates/horizon-client/src/game/network/lan_actions/movement.rs b/crates/horizon-client/src/game/network/lan_actions/movement.rs
-index cd79d068..8c1314bd 100644
+index cd79d068..0ab0f213 100644
 --- a/crates/horizon-client/src/game/network/lan_actions/movement.rs
 +++ b/crates/horizon-client/src/game/network/lan_actions/movement.rs
-@@ -41,17 +41,18 @@ impl Game<'_> {
+@@ -41,17 +41,19 @@ impl Game<'_> {
              return;
          };
          let start = !g.fall_flying && self.guest_can_glide(conn) == Some(true);
@@ -852,10 +1180,597 @@ index cd79d068..8c1314bd 100644
          if let Some(host) = self.lan.as_mut() {
              let _ = host.hub.update_guest(conn, |g| {
 -                let gliding = start && !in_liquid;
++                g.lava_jump = false;
 +                let gliding = start && !in_water;
                  if g.fall_flying != gliding {
                      g.fall_flying = gliding;
                      changed = Some((g.uuid, g.name.clone(), gliding));
+@@ -87,6 +89,7 @@ impl Game<'_> {
+             host.hub
+                 .update_guest(conn, |g| {
+                     // A landing's window runs out by the tick, gliding again or not.
++                    g.lava_jump = false;
+                     g.glide_landing = g.glide_landing.saturating_sub(1);
+                     if !g.fall_flying {
+                         if let Some(m) = g.motion.as_mut() {
+diff --git a/crates/horizon-client/src/game/network/lan_actions/packets.rs b/crates/horizon-client/src/game/network/lan_actions/packets.rs
+index ec836b32..85979fc6 100644
+--- a/crates/horizon-client/src/game/network/lan_actions/packets.rs
++++ b/crates/horizon-client/src/game/network/lan_actions/packets.rs
+@@ -196,7 +196,7 @@ impl Game<'_> {
+         let Some(host) = self.lan.as_ref() else {
+             return;
+         };
+-        let Some(gi) = host.hub.guests.iter().position(|g| g.conn == conn) else {
++        let Some(gi) = host.hub.guests.connection_index(conn) else {
+             return;
+         };
+         // ServerPlayer.die sets waitingForRespawn, which stops only the handlers behind
+@@ -1538,7 +1538,7 @@ impl Game<'_> {
+         });
+         if picked.flatten().is_some()
+             && let Some(host) = self.lan.as_ref()
+-            && let Some(g) = host.hub.guests.iter().find(|g| g.conn == conn)
++            && let Some(g) = host.hub.guest(conn)
+         {
+             host.hub.send_to(
+                 conn,
+diff --git a/crates/horizon-client/src/game/network/lan_actions/shared.rs b/crates/horizon-client/src/game/network/lan_actions/shared.rs
+index 4cc64ca3..276abcde 100644
+--- a/crates/horizon-client/src/game/network/lan_actions/shared.rs
++++ b/crates/horizon-client/src/game/network/lan_actions/shared.rs
+@@ -379,6 +379,9 @@ fn building_player(g: &horizon_client::lan::guest::Guest) -> BuildingPlayer {
+ }
+ 
+ use horizon_client::lan::guest_list::GuestList;
++#[path = "siderite/crowd.rs"]
++mod crowd;
++pub(in crate::game) use crowd::PacketBatch;
+ 
+ thread_local! {
+     /// The hub's bodies for the turns of one `tick_guests`, built once instead
+@@ -419,6 +422,9 @@ pub(super) fn refresh_bodies(guests: &GuestList, (built_for, bodies): &(u64, Hub
+ /// The hub's current bodies, across dimensions. A borrowed ancestor's
+ /// live body takes precedence over this saved state until its turn returns.
+ fn building_players(host: &LanHost) -> HubBodies {
++    if let Some(bodies) = crowd::packet_bodies(&host.hub.guests) {
++        return bodies;
++    }
+     BUILDING_CACHE.with(|c| bodies_of(&host.hub.guests, c.borrow().as_ref()))
+ }
+ 
+diff --git a/crates/horizon-client/src/game/network/lan_actions/tests/building_cache.rs b/crates/horizon-client/src/game/network/lan_actions/tests/building_cache.rs
+index 0e8a7731..b0208cfa 100644
+--- a/crates/horizon-client/src/game/network/lan_actions/tests/building_cache.rs
++++ b/crates/horizon-client/src/game/network/lan_actions/tests/building_cache.rs
+@@ -336,6 +336,29 @@ fn listed_guest(conn: u32) -> Guest {
+     guest
+ }
+ 
++#[test]
++fn consecutive_packets_see_moves_and_replacements_between_actions() {
++    use crate::game::lan_actions::crowd::{PacketBatch, packet_bodies};
++    use horizon_client::lan::guest_list::GuestList;
++
++    let mut guests = GuestList::default();
++    for conn in 1..=10 {
++        guests.push(listed_guest(conn));
++    }
++    let batch = PacketBatch::enter();
++    let before = body_bits(&packet_bodies(&guests).unwrap());
++    guests.update(3, |g| g.position[0] += 12.0);
++    let moved = body_bits(&packet_bodies(&guests).unwrap());
++    assert_ne!(before, moved);
++    assert_eq!(moved, body_bits(&built_bodies(&guests).1));
++    drop(guests.replace(2, listed_guest(11)));
++    let replaced = body_bits(&packet_bodies(&guests).unwrap());
++    assert_ne!(moved, replaced);
++    assert_eq!(replaced, body_bits(&built_bodies(&guests).1));
++    drop(batch);
++    assert!(packet_bodies(&guests).is_none());
++}
++
+ /// Compared with `VanillaEntityObstructionOracle` by the entity obstruction harness.
+ #[test]
+ fn a_dead_player_blocks_building_until_its_body_is_removed() {
+diff --git a/crates/horizon-client/src/game/network/lan_actions/tick.rs b/crates/horizon-client/src/game/network/lan_actions/tick.rs
+index e687fff7..0e345d15 100644
+--- a/crates/horizon-client/src/game/network/lan_actions/tick.rs
++++ b/crates/horizon-client/src/game/network/lan_actions/tick.rs
+@@ -146,7 +146,7 @@ impl Game<'_> {
+             let Some(host) = self.lan.as_mut() else {
+                 return;
+             };
+-            let Some(gi) = host.hub.guests.iter().position(|g| g.conn == conn) else {
++            let Some(gi) = host.hub.guests.connection_index(conn) else {
+                 continue;
+             };
+             let entity_id = host.hub.guests[gi].entity_id as u32;
+diff --git a/crates/horizon-client/src/game/network/lan_vehicles.rs b/crates/horizon-client/src/game/network/lan_vehicles.rs
+index a5e6ab8f..59c36223 100644
+--- a/crates/horizon-client/src/game/network/lan_vehicles.rs
++++ b/crates/horizon-client/src/game/network/lan_vehicles.rs
+@@ -338,7 +338,7 @@ impl Game<'_> {
+         let Some(host) = self.lan.as_ref() else {
+             return;
+         };
+-        let Some(gi) = host.hub.guests.iter().position(|g| g.conn == conn) else {
++        let Some(gi) = host.hub.guests.connection_index(conn) else {
+             return;
+         };
+         let g = &host.hub.guests[gi];
+@@ -462,7 +462,7 @@ impl Game<'_> {
+     /// and its last good vehicle position is where the vehicle is.
+     pub(super) fn guest_boarded(&mut self, conn: u32, before: Option<u32>) {
+         let Some((gi, vehicle)) = self.lan.as_ref().and_then(|host| {
+-            let gi = host.hub.guests.iter().position(|g| g.conn == conn)?;
++            let gi = host.hub.guests.connection_index(conn)?;
+             let vehicle = host.hub.guests[gi].vehicle?;
+             Some((gi, vehicle))
+         }) else {
+@@ -557,7 +557,7 @@ impl Game<'_> {
+         let Some(host) = self.lan.as_ref() else {
+             return;
+         };
+-        let Some(gi) = host.hub.guests.iter().position(|g| g.conn == conn) else {
++        let Some(gi) = host.hub.guests.connection_index(conn) else {
+             return;
+         };
+         let [x, y, z] = p.position;
+diff --git a/crates/horizon-client/src/game/network/prediction.rs b/crates/horizon-client/src/game/network/prediction.rs
+index 42a076f6..d529a469 100644
+--- a/crates/horizon-client/src/game/network/prediction.rs
++++ b/crates/horizon-client/src/game/network/prediction.rs
+@@ -149,13 +149,12 @@ impl Game<'_> {
+         };
+         // A charge whose hand no longer holds a trident is over on the client: the stack taken,
+         // or another put in its place.
+-        let _ = host.hub.update_guest(conn, |g| {
+-            if g.riptide_charge
++        if host.hub.guest(conn).is_some_and(|g| {
++            g.riptide_charge
+                 .is_some_and(|c| Self::charged_trident(g, &c).is_none())
+-            {
+-                g.riptide_charge = None;
+-            }
+-        });
++        }) {
++            let _ = host.hub.update_guest(conn, |g| g.riptide_charge = None);
++        }
+         let item_use = self.guest_use_slowdown(conn);
+         let Some(host) = self.lan.as_mut() else {
+             return;
+@@ -281,7 +280,13 @@ impl Game<'_> {
+             .and_then(|ac| ac.recorder.as_deref())
+             .is_some_and(Recorder::recording);
+         if over.is_none() && !recording {
+-            let _ = host.hub.update_guest(conn, drop_spent_launch);
++            if host
++                .hub
++                .guest(conn)
++                .is_some_and(|g| g.riptide_launch.is_some())
++            {
++                let _ = host.hub.update_guest(conn, drop_spent_launch);
++            }
+             return;
+         }
+         // Through the guest list alone: the excuse borrows from it while the recorder takes it.
+@@ -387,9 +392,9 @@ impl Game<'_> {
+         let bounds = (pos, pos);
+         for i in 0..host.hub.guests.len() {
+             if host.hub.guests[i].dimension == dim {
+-                host.hub.guests.update(i, |g| {
+-                    horizon_client::lan::prediction::note_changes(g, tick, bounds, &positions);
+-                });
++                host.hub
++                    .guests
++                    .note_changes_if_near(i, tick, bounds, &positions);
+             }
+         }
+     }
+diff --git a/crates/horizon-client/src/game/runtime/region_cell.rs b/crates/horizon-client/src/game/runtime/region_cell.rs
+index 0cb187a2..c0dcc37a 100644
+--- a/crates/horizon-client/src/game/runtime/region_cell.rs
++++ b/crates/horizon-client/src/game/runtime/region_cell.rs
+@@ -31,6 +31,8 @@ use std::time::{Duration, Instant};
+ 
+ #[path = "region_cell/deadline.rs"]
+ mod deadline;
++#[path = "region_cell/siderite.rs"]
++mod siderite;
+ 
+ /// How far behind its schedule a region may fall before it skips ahead instead of catching up (vanilla's
+ /// `MinecraftServer.OVERLOADED_THRESHOLD_NANOS`).
+@@ -464,6 +466,7 @@ impl RegionCell {
+         let mut block_states = BlockStateScope::enter();
+         horizon_threads::release_if_asked();
+         let mut pumped = Instant::now();
++        let mut budget = siderite::PumpBudget::default();
+         loop {
+             let (mut w, work, due_at) = {
+                 let mut st = self.lock();
+@@ -474,6 +477,13 @@ impl RegionCell {
+                     }
+                     if st.game.is_some() && !st.wanted {
+                         let now = Instant::now();
++                        if st.next.is_none()
++                            && let Some(game) = st.game.as_ref()
++                            && let Some(link) = game.regions.link.as_ref()
++                        {
++                            st.next =
++                                Some(siderite::initial(now, game.region_tick_interval(), link.id));
++                        }
+                         match st.next {
+                             Some(at) if at > now => {
+                                 let loading = st.game.as_ref().is_some_and(|w| w.streaming.busy());
+@@ -485,15 +495,31 @@ impl RegionCell {
+                                 } else {
+                                     horizon_threads::RELEASE_POLL
+                                 };
+-                                st = self
+-                                    .wake
+-                                    .wait_timeout(st, (at - now).min(most))
+-                                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+-                                    .0;
+-                                if loading && pumped.elapsed() >= PUMP_PERIOD && Instant::now() < at
+-                                {
++                                match siderite::wait(at - now, most, cfg!(windows)) {
++                                    siderite::Wait::Precise(duration) => {
++                                        drop(st);
++                                        horizon_threads::sleep_high_res(duration);
++                                        st = self.lock();
++                                    }
++                                    siderite::Wait::Notify(duration) => {
++                                        st = self
++                                            .wake
++                                            .wait_timeout(st, duration)
++                                            .unwrap_or_else(std::sync::PoisonError::into_inner)
++                                            .0;
++                                    }
++                                }
++                                if loading && pumped.elapsed() >= PUMP_PERIOD {
+                                     pumped = Instant::now();
+-                                    st = self.pump(st, &mut block_states);
++                                    if budget.fits(at.saturating_duration_since(pumped))
++                                        && st
++                                            .game
++                                            .as_ref()
++                                            .is_some_and(|w| w.streaming.has_results())
++                                    {
++                                        st = self.pump(st, &mut block_states);
++                                        budget.observe(pumped.elapsed());
++                                    }
+                                 }
+                             }
+                             _ => break,
+@@ -591,7 +617,9 @@ impl RegionCell {
+             }
+             let took = began.elapsed();
+             let interval = w.region_tick_interval();
++            let region_id = w.regions.link.as_ref().map_or(0, |link| link.id);
+             super::region_profile::record_region_tick(
++                region_id,
+                 took,
+                 result.is_ok() && report.seen.is_some(),
+                 began.saturating_duration_since(due_at),
+@@ -613,7 +641,6 @@ impl RegionCell {
+             {
+                 st.ends.pop_front();
+             }
+-            let region_id = w.regions.link.as_ref().map_or(0, |link| link.id);
+             st.next = Some(deadline::next(st.next, now, interval, region_id));
+             let parks = report.wants.is_some();
+             st.report.absorb(report);
+diff --git a/crates/horizon-client/src/game/runtime/region_pool.rs b/crates/horizon-client/src/game/runtime/region_pool.rs
+index 9210cdf5..21625962 100644
+--- a/crates/horizon-client/src/game/runtime/region_pool.rs
++++ b/crates/horizon-client/src/game/runtime/region_pool.rs
+@@ -73,7 +73,13 @@ impl Pool {
+         horizon_threads::release_if_asked();
+         loop {
+             horizon_threads::server_core::apply_dedicated_worker_limit();
++            // Region simulation has the same tick deadline as the main server.
++            // Restore the pool thread before allocator maintenance or reuse.
++            let favoured = horizon_threads::favour_current();
+             job();
++            if favoured {
++                horizon_threads::unfavour_current();
++            }
+             horizon_threads::release_free_memory();
+             match self.next() {
+                 Some(next) => job = next,
+diff --git a/crates/horizon-client/src/game/runtime/region_profile.rs b/crates/horizon-client/src/game/runtime/region_profile.rs
+index 4aed63d4..dbb49a3c 100644
+--- a/crates/horizon-client/src/game/runtime/region_profile.rs
++++ b/crates/horizon-client/src/game/runtime/region_profile.rs
+@@ -4,6 +4,9 @@
+ use std::sync::Mutex;
+ use std::time::{Duration, Instant};
+ 
++#[path = "region_profile/siderite.rs"]
++mod siderite;
++
+ /// One worker's CPU clock. Measure phases on the executing thread so time
+ /// waiting for a core or a lock is excluded. No allocation or lock per phase.
+ #[derive(Clone, Copy)]
+@@ -23,8 +26,10 @@ pub(super) enum Phase {
+     Save,
+     Topology,
+     Report,
++    Packets,
++    Guests,
+ }
+-const PHASES: [&str; 15] = [
++const PHASES: [&str; 17] = [
+     "setup",
+     "stream",
+     "network",
+@@ -40,6 +45,8 @@ const PHASES: [&str; 15] = [
+     "save",
+     "topology",
+     "report",
++    "packets",
++    "guests",
+ ];
+ 
+ #[derive(Default)]
+@@ -102,6 +109,8 @@ pub(super) fn lap(phase: Phase) {
+ #[derive(Default)]
+ struct WorkerWindow {
+     detailed: usize,
++    per_region: std::collections::BTreeMap<u64, usize>,
++    spikes: std::collections::BTreeMap<u64, siderite::Spikes>,
+     phase_wall: [Duration; PHASES.len()],
+     late: Duration,
+     max_late: Duration,
+@@ -131,6 +140,7 @@ static REGION_TICKS: std::sync::LazyLock<Mutex<WorkerWindow>> =
+ 
+ /// Merge the completed tick once, under the existing wall-time lock.
+ pub(super) fn record_region_tick(
++    region_id: u64,
+     took: Duration,
+     completed: bool,
+     late: Duration,
+@@ -145,6 +155,16 @@ pub(super) fn record_region_tick(
+         window.wall.push(took.as_secs_f32() * 1000.0);
+         if completed && worker.wall_start.is_some() {
+             window.detailed += 1;
++            *window.per_region.entry(region_id).or_default() += 1;
++            let spike = window.spikes.entry(region_id).or_default();
++            spike.save_peak = spike.save_peak.max(worker.wall[Phase::Save as usize]);
++            spike.record(
++                interval,
++                late,
++                took,
++                &worker.wall,
++                worker.last.map(|_| worker.cpu.as_slice()),
++            );
+             for (sum, elapsed) in window.phase_wall.iter_mut().zip(worker.wall) {
+                 *sum += elapsed;
+             }
+@@ -194,6 +214,22 @@ fn region_tick_stats() -> (usize, f32, f32, f32, f32) {
+         );
+     }
+     if window.detailed > 0 {
++        // Emit after releasing REGION_TICKS. One bounded summary per region.
++        let ms = |time: Duration| time.as_secs_f64() * 1000.0;
++        for (id, spike) in &window.spikes {
++            log::info!(
++                "regions: spike region {id} slow {} late_only {} peak_ms {:.3} lag_ms {:.3} cpu_ms {:.3} phase {} phase_ms {:.3} save_peak_ms {:.3}",
++                spike.slow,
++                spike.late_only,
++                ms(spike.peak),
++                ms(spike.lag),
++                spike.cpu.map_or(-1.0, ms),
++                PHASES[spike.phase],
++                ms(spike.phase_wall),
++                ms(spike.save_peak),
++            );
++        }
++        log::info!("regions: completed per region {:?}", window.per_region);
+         log::info!(
+             "regions: worker detail ticks {} scheduled {} missed {} lag_sum_ms {:.3} lag_max_ms {:.3} scanned {} rebuilds {}",
+             window.detailed,
+diff --git a/crates/horizon-client/src/game/runtime/region_saves.rs b/crates/horizon-client/src/game/runtime/region_saves.rs
+index e5f2176d..e0c15da5 100644
+--- a/crates/horizon-client/src/game/runtime/region_saves.rs
++++ b/crates/horizon-client/src/game/runtime/region_saves.rs
+@@ -19,6 +19,9 @@
+ //! region home first.
+ use super::*;
+ 
++#[path = "region_saves/siderite.rs"]
++mod siderite;
++
+ /// Returned when a region game's write is aborted because the watchdog abandoned it or its
+ /// generation changed before committing to disk.
+ #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+@@ -88,6 +91,7 @@ fn merge_due_at(
+ /// The saves the server asked of its regions, and where a region stands with them.
+ #[derive(Default)]
+ pub(super) struct SaveRounds {
++    pub(super) players: siderite::PlayerBatch,
+     /// The server's game: the last save it asked of the regions, and the last that asked for the chunks to be on
+     /// disk when it ends (`save-all flush`, a save that waits).
+     asked: u64,
+@@ -289,6 +293,11 @@ impl Game<'_> {
+         }
+         targets.sort_by_key(|(dim, uid, _)| (dim.id(), *uid));
+         let count = targets.len();
++        let window = if stagger && !wait && !durable_round {
++            window.max(self.player_save_window(count))
++        } else {
++            window
++        };
+         let now = std::time::Instant::now();
+         for (rank, (dim, _, idx)) in targets.into_iter().enumerate() {
+             let delay = routine_save_delay(rank, count, window);
+@@ -300,7 +309,12 @@ impl Game<'_> {
+                 .and_then(|set| set.games.get_mut(idx))
+             {
+                 slot.save_sent = save.0;
+-                slot.post(move |w| w.take_save_ask_at(save, not_before));
++                slot.post(move |w| {
++                    w.take_save_ask_at(save, not_before);
++                    if stagger && !wait && !durable_round {
++                        w.regions.saves.players.routine = Some(save.0);
++                    }
++                });
+             }
+         }
+         if wait {
+@@ -497,6 +511,10 @@ impl Game<'_> {
+     /// Attempts the region's due save (or a failed landed region save on the server game) and
+     /// reports whether it succeeded, was abandoned, or failed.
+     pub(super) fn try_save_region_if_due(&mut self) -> RegionSaveStep {
++        self.try_save_region_step(false)
++    }
++
++    fn try_save_region_step(&mut self, tick: bool) -> RegionSaveStep {
+         if !self.region_write_allowed() {
+             return RegionSaveStep::Abandoned;
+         }
+@@ -512,7 +530,11 @@ impl Game<'_> {
+             return RegionSaveStep::Ok;
+         }
+         let saved = if self.regions.worker {
+-            self.save_region(flush)
++            match self.save_region_step(round, flush, tick) {
++                Ok(false) => return RegionSaveStep::Ok,
++                Ok(true) => Ok(()),
++                Err(e) => Err(e),
++            }
+         } else {
+             // Retry a landed region's unfinished save without advancing `asked` or re-notifying
+             // other resident regions.
+@@ -539,6 +561,7 @@ impl Game<'_> {
+                     }
+                     self.regions.saves.saved = round;
+                     self.regions.saves.saved_flush = flush;
++                    self.regions.saves.players = Default::default();
+                 }
+                 self.regions.saves.due = None;
+                 self.regions.saves.due_at = None;
+@@ -564,7 +587,9 @@ impl Game<'_> {
+     pub(super) fn save_round_written(&self) -> u64 {
+         let saves = &self.regions.saves;
+         if self.regions.worker {
+-            saves.saved
++            // Entities already reached the save pass. Only the player FIFO
++            // remains outstanding, so outgoing parcels carry this round.
++            saves.players.pending.unwrap_or(saves.saved)
+         } else {
+             saves.completed
+         }
+@@ -579,6 +604,9 @@ impl Game<'_> {
+         let flush = if self.regions.worker {
+             let saves = &self.regions.saves;
+             if saves.due.is_some() {
++                if saves.players.pending.is_some() {
++                    self.regions.saves.resave = true;
++                }
+                 return;
+             }
+             saves.saved_flush
+@@ -698,8 +726,8 @@ impl Game<'_> {
+     }
+ 
+     /// A region's own save: its chunks and entities (`save_level_pass`, which leaves the level's data to the
+-    /// server), the raids and the dragon fight it owns, and the players it holds.
+-    fn save_region(&mut self, flush: bool) -> Result<()> {
++    /// server), the raids and the dragon fight it owns. The player pass follows.
++    fn save_region_level(&mut self, flush: bool) -> Result<()> {
+         if !self.region_write_allowed() {
+             return Err(RegionAbandoned.into());
+         }
+@@ -711,7 +739,6 @@ impl Game<'_> {
+         if !self.region_write_allowed() {
+             return Err(RegionAbandoned.into());
+         }
+-        self.save_region_players()?;
+         Ok(())
+     }
+ 
+diff --git a/crates/horizon-client/src/game/runtime/regions.rs b/crates/horizon-client/src/game/runtime/regions.rs
+index 9b81a37d..a921e003 100644
+--- a/crates/horizon-client/src/game/runtime/regions.rs
++++ b/crates/horizon-client/src/game/runtime/regions.rs
+@@ -1586,6 +1586,7 @@ impl Game<'_> {
+ 
+     /// Takes a player kit from this game's host together with their `CombatTracker`.
+     pub(super) fn take_player_kit(&mut self, conn: u32, dim: Dim) -> Option<super::lan::PlayerKit> {
++        self.drain_region_players();
+         let mut kit = self.lan.as_mut()?.take_player_kit(conn, dim)?;
+         kit.combat = self.guest_combat.remove(&conn);
+         Some(kit)
+@@ -1850,6 +1851,8 @@ impl Game<'_> {
+         w: &mut Game<'_>,
+         chunks: &[ChunkPos],
+     ) -> horizon_client::random_sequences::RandomSequences {
++        self.drain_region_players();
++        w.drain_region_players();
+         // Complete a deferred routine save while the region still owns all of its chunks,
+         // entities, players, and pending portal arrivals (before landing resets its save state).
+         if !self.regions.worker {
+@@ -3360,6 +3363,7 @@ impl Game<'_> {
+         // Its players' packets first, before its block ticks, as vanilla.
+         self.tick_lan_packets();
+         steps.lap("region_packets");
++        super::region_profile::detail_lap(Phase::Packets);
+         lap(Phase::Network);
+         if self.region_abandoned() {
+             return Ok(());
+@@ -3712,7 +3716,7 @@ impl Game<'_> {
+         steps.lap("region_portals_scores");
+         // A save the server asked for: the region writes its own chunks, entities and players (region_saves.rs).
+         detail_lap(Phase::Finish);
+-        self.save_region_if_due();
++        self.save_region_tick();
+         detail_lap(Phase::Save);
+         steps.lap("region_save");
+         self.publish_server_debug(self.dim);
+@@ -4083,6 +4087,7 @@ impl Game<'_> {
+         area: Area,
+         link: &RegionLink,
+     ) -> std::result::Result<Born, Box<Game<'static>>> {
++        self.drain_region_players();
+         let _ = self.finish_player_autosaves(true);
+         let Some(mut host) = self.lan.take() else {
+             return Err(dest);
+diff --git a/crates/horizon-client/src/game/world/autosave.rs b/crates/horizon-client/src/game/world/autosave.rs
+index 12f06ae0..8ac78716 100644
+--- a/crates/horizon-client/src/game/world/autosave.rs
++++ b/crates/horizon-client/src/game/world/autosave.rs
+@@ -48,14 +48,28 @@ impl Game<'_> {
+     }
+ 
+     pub(super) fn finish_player_autosaves(&mut self, wait: bool) -> Result<bool> {
++        if wait {
++            self.regions.saves.players.release();
++        }
+         let saved = self.player_autosaves.completed(wait);
+-        if !saved.is_empty() {
++        // The player directory is already on disk after a successful write.
++        // Avoid reopening it every tick when no native callback can run.
++        if !saved.is_empty()
++            && (self.regions.saves.players.pending.is_none()
++                || !mod_api::__private::mods().is_empty())
++        {
+             let directory = horizon_client::lan::playerdata::directory(&self.world_root);
+             for player in saved {
+                 self.native_player_save_to_file(player.uuid, &player.name, &directory);
+             }
+         }
+         let result = self.player_autosaves.writes_finished();
++        // A logout barrier may observe an error before the save tick does.
++        // Keep the ask due and retry the full transaction in that case.
++        if result.is_err() {
++            self.regions.saves.players.release();
++            self.regions.saves.players.pending = None;
++        }
+         if self.pending_autosave_notification && !matches!(result, Ok(false)) {
+             self.pending_autosave_notification = false;
+             // A storage failure latched while this batch was queued (the
 diff --git a/crates/horizon-client/src/game/world/levels.rs b/crates/horizon-client/src/game/world/levels.rs
 index 48373b14..9b233250 100644
 --- a/crates/horizon-client/src/game/world/levels.rs
@@ -1045,8 +1960,121 @@ index 93987bd4..d2895a8c 100644
      #[test]
      fn integer_bounds_and_entity_flags() {
          let p: Value = serde_json::from_str(r#"{"min": 1, "max": 1000}"#).unwrap();
+diff --git a/crates/horizon-client/src/lan/conn.rs b/crates/horizon-client/src/lan/conn.rs
+index f6b8bb4f..f8f27c07 100644
+--- a/crates/horizon-client/src/lan/conn.rs
++++ b/crates/horizon-client/src/lan/conn.rs
+@@ -7,9 +7,11 @@
+ //! thread, frame, compress and encrypt what the game queues, and keep the
+ //! keep-alive schedule on their own so a long tick never times a client out.
+ mod cauldron_wire;
++mod lifecycle;
+ #[cfg(test)]
+ mod payload_order_tests;
+ mod payloads;
++pub(super) mod siderite;
+ use super::config_payloads::{
+     ConfigIo, LockedConfigSink, negotiation_disconnect, payload_disconnect, receive_configuration,
+     send_payload_control,
+@@ -529,6 +531,8 @@ struct ConnectionInfo {
+ #[derive(Default)]
+ struct Tab {
+     listed: crate::fast_hash::FxHashSet<u128>,
++    /// The last complete latency list verified against this unchanged set.
++    complete_latency: Option<Arc<[u128]>>,
+     /// What the packets out for a mod's ruling ([`PlayerSender::take_staged`]) would change.
+     ruling: Vec<TabChange>,
+ }
+@@ -936,6 +940,7 @@ impl PlayerSender {
+         tab_changes(bodies, |change| {
+             let tab = tab.get_or_insert_with(|| self.tab());
+             if change.apply(&mut tab.listed) {
++                tab.complete_latency = None;
+                 self.info.tab_version.fetch_add(1, Ordering::Release);
+             }
+         });
+@@ -3747,12 +3752,15 @@ impl io_pool::Session for PlayConn {
+                                     // kick first so the game still publishes it
+                                     // once, with its reason, as `player_kicked`
+                                     // (the `Left` follows, in channel order).
+-                                    let _ = self.shared.events.send_over_budget(NetEvent::Kicked {
+-                                        conn: self.conn,
+-                                        player: self.uuid,
+-                                        name: self.name.clone(),
+-                                        reason: text.clone(),
+-                                    });
++                                    let _ = lifecycle::publish(
++                                        &self.shared.events,
++                                        NetEvent::Kicked {
++                                            conn: self.conn,
++                                            player: self.uuid,
++                                            name: self.name.clone(),
++                                            reason: text.clone(),
++                                        },
++                                    );
+                                     kick((reason, text))
+                                 } else {
+                                     Verdict::Go
+@@ -3807,11 +3815,10 @@ impl io_pool::Session for PlayConn {
+         if let Some(NetEvent::Packet(_, _, bytes)) = self.deferred.take() {
+             self.undrained.taken(bytes);
+         }
+-        if self
+-            .shared
+-            .events
+-            .send_over_budget(NetEvent::Left(self.conn, reason))
+-            .is_err()
++        // Shutdown drops the ingress receiver after saving the remaining guests.
++        if let Err(error) =
++            lifecycle::publish(&self.shared.events, NetEvent::Left(self.conn, reason))
++            && error.reason != crate::net::ingress::Refusal::Closed
+         {
+             log::warn!(
+                 "Horizon: conn {}'s leave was dropped; the hub keeps its guest until a duplicate login replaces it",
+@@ -4199,8 +4206,11 @@ fn frame_one(
+     shared: bool,
+ ) -> horizon_protocol::Result<()> {
+     match writer.framing() {
++        // A shared light update may carry just one 2 KiB nibble array.
++        // Compress it once for all viewers, even below the chunk cutoff.
+         horizon_protocol::connection::Framing::Network(Some(t))
+-            if body.len() >= t.max(SHARED_FRAME_MIN) =>
++            if body.len() >= t
++                && (body.len() >= SHARED_FRAME_MIN || shared && body.len() >= 2048) =>
+         {
+             writer.frame_into(&SharedFrames::get().contents(body, t, shared)?, out);
+         }
+diff --git a/crates/horizon-client/src/lan/guest.rs b/crates/horizon-client/src/lan/guest.rs
+index d692f176..48e72309 100644
+--- a/crates/horizon-client/src/lan/guest.rs
++++ b/crates/horizon-client/src/lan/guest.rs
+@@ -1,6 +1,7 @@
+ //! A remote player: connection, position, chunk and entity views, and the
+ //! player state (inventory, health, game mode) that the host's gameplay code
+ //! operates on when it acts for them.
++mod lava_jump;
+ use super::prediction::{
+     MoveBoundary,
+     record::{Change, Record, Worn},
+@@ -415,6 +416,8 @@ pub struct Guest {
+     /// The last `ServerboundPlayerInputPacket` flags (forward 1, backward 2,
+     /// left 4, right 8, jump 16, shift 32, sprint 64).
+     pub input: u8,
++    /// A vanilla jump press waiting for this tick's glide check.
++    pub lava_jump: bool,
+     /// The boat or minecart the player rides (`Entity.getVehicle`).
+     pub vehicle: Option<u32>,
+     /// The player's place in its vehicle's `getPassengers`, from `Game::boarding_order`, beside
+@@ -1188,6 +1191,7 @@ impl Guest {
+             debug_subscriptions: Vec::new(),
+             sneaking: false,
+             input: 0,
++            lava_jump: false,
+             vehicle: None,
+             vehicle_order: 0,
+             vehicle_good: None,
 diff --git a/crates/horizon-client/src/lan/hub.rs b/crates/horizon-client/src/lan/hub.rs
-index 9d75fe51..b23f317c 100644
+index 9d75fe51..a94dd340 100644
 --- a/crates/horizon-client/src/lan/hub.rs
 +++ b/crates/horizon-client/src/lan/hub.rs
 @@ -551,6 +551,11 @@ pub struct Hub {
@@ -1087,7 +2115,24 @@ index 9d75fe51..b23f317c 100644
          // A player back from a region: a region's own hub is told in `copy_region_settings`.
          self.tell_missed_distances();
          self.end_refreshes();
-@@ -7141,6 +7158,7 @@ impl Hub {
+@@ -6801,6 +6818,7 @@ impl Hub {
+                 }
+                 S::PlayerInput(p) => {
+                     self.guests.update(i, |g| {
++                        g.record_lava_jump(p.flags);
+                         g.input = p.flags;
+                         if g.client_loaded() {
+                             // The events only tell the mods: nothing is queued with none loaded.
+@@ -6988,7 +7006,7 @@ impl Hub {
+         let Some(i) = self.guests.connection_index(conn) else {
+             return;
+         };
+-        self.guests.update(i, |g| {
++        self.guests.update_nameless(i, |g| {
+             // One that got on a vehicle in that tick and moved it ends the tick of that move too.
+             let end = known.filter(|_| g.vehicle.is_none() || !g.movement_this_tick);
+             let end = end.unwrap_or_else(|| g.end_movement_tick());
+@@ -7141,6 +7159,7 @@ impl Hub {
          ctx: &TickCtx,
          events: &mut Vec<HostEvent>,
      ) {
@@ -1095,7 +2140,7 @@ index 9d75fe51..b23f317c 100644
          let (frozen, (check, elytra_check)) = (self.ticking.1, self.movement_checks);
          let loop_context = &self.loop_context;
          let to = [
-@@ -7179,7 +7197,17 @@ impl Hub {
+@@ -7179,7 +7198,17 @@ impl Hub {
                  g.received_moves += 1;
                  let mut packets = g.received_moves - g.known_moves;
                  if packets > 5 {
@@ -1114,6 +2159,30 @@ index 9d75fe51..b23f317c 100644
                  }
                  // shouldCheckPlayerMovement (never the single-player owner).
                  if !owner && check && (!g.fall_flying || elytra_check) {
+@@ -8487,6 +8516,7 @@ impl Hub {
+             // It holds no key either (`LocalPlayer.lastSentInput`, `ServerPlayer.lastClientInput`), and reports
+             // its keys only when they differ from none.
+             g.input = 0;
++            g.lava_jump = false;
+             if !credits {
+                 g.effects = Default::default();
+                 g.sent_effects.clear();
+diff --git a/crates/horizon-client/src/lan/hub/block_changes.rs b/crates/horizon-client/src/lan/hub/block_changes.rs
+index 24f93dc3..84c7c68d 100644
+--- a/crates/horizon-client/src/lan/hub/block_changes.rs
++++ b/crates/horizon-client/src/lan/hub/block_changes.rs
+@@ -352,9 +352,8 @@ impl Hub {
+             if recording {
+                 let bounds = crate::lan::prediction::bounds(&positions);
+                 for i in in_level(&holders) {
+-                    self.guests.update(i, |g| {
+-                        crate::lan::prediction::note_changes(g, self.ticks, bounds, &positions);
+-                    });
++                    self.guests
++                        .note_changes_if_near(i, self.ticks, bounds, &positions);
+                 }
+             }
+             // Block entities with data the client shows.
 diff --git a/crates/horizon-client/src/lan/hub/move_collision.rs b/crates/horizon-client/src/lan/hub/move_collision.rs
 index 3474ed1f..0110e6d9 100644
 --- a/crates/horizon-client/src/lan/hub/move_collision.rs
@@ -1143,11 +2212,136 @@ index 3474ed1f..0110e6d9 100644
      if fail {
          let unobstructed = no_world_collision(
              world,
+diff --git a/crates/horizon-client/src/lan/hub/tab_list.rs b/crates/horizon-client/src/lan/hub/tab_list.rs
+index f1f97b71..d137a9d3 100644
+--- a/crates/horizon-client/src/lan/hub/tab_list.rs
++++ b/crates/horizon-client/src/lan/hub/tab_list.rs
+@@ -1,10 +1,11 @@
+ //! Each client's player list (the Tab list), kept by one comparison: the players its viewer may see
+-//! now ([`Shared::roster_seen`]) against the entries its client has ([`PlayerSender::tab_list`]).
++//! now ([`Shared::roster_seen`]) against the entries its client has ([`crate::lan::PlayerSender::tab_list`]).
+ //! Joins, leaves, hides, shows, grants, hand-overs and region changes only change what is compared;
+ //! [`Hub::sync_tab_list`] is the only place that sends the entries and their removals.
+ use super::*;
++mod siderite;
+ use crate::fast_hash::{FxHashMap, FxHashSet};
+-use crate::lan::{PlayerSender, RosterEntry, Shared, SharedNames};
++use crate::lan::{RosterEntry, Shared, SharedNames};
+ 
+ type Nodes = std::collections::HashMap<u128, mod_api::PermissionNode>;
+ 
+@@ -128,8 +129,9 @@ impl Hub {
+ 
+     /// [`Self::sync_tab_list`] for each of this hub's players.
+     pub(in crate::lan) fn sync_tab_lists(&mut self) {
++        let mut snapshot = None;
+         for i in 0..self.guests.len() {
+-            self.sync_tab_list(i);
++            self.sync_tab_list_in(i, &mut snapshot);
+         }
+     }
+ 
+@@ -137,6 +139,10 @@ impl Hub {
+     /// Nothing is looked at while the roster, the hides, its own sight and its client's list are as
+     /// they were at the last look.
+     pub(super) fn sync_tab_list(&mut self, i: usize) {
++        self.sync_tab_list_in(i, &mut None);
++    }
++
++    fn sync_tab_list_in(&mut self, i: usize, snapshot: &mut Option<siderite::Snapshot>) {
+         let shared = Arc::clone(&self.lan.shared);
+         for _ in 0..TRIES {
+             let g = &self.guests[i];
+@@ -165,29 +171,10 @@ impl Hub {
+                 grants: Arc::clone(g.tracker.node_grants()),
+                 refreshing: self.refreshing.clone(),
+             };
+-            let mut online = FxHashSet::default();
+-            // Each player whose entry is wrong: its uuid, and the entry it should have.
+-            let mut wrong = Vec::new();
+-            (cause.roster, cause.names) = shared.roster_seen(&self.sight(g), |e, seen| {
+-                if e.uuid == g.uuid {
+-                    return;
+-                }
+-                online.insert(e.uuid);
+-                let has = client.then.contains(&e.uuid);
+-                // The entry of an earlier connection is not this one's.
+-                let old = has && sent.get(&e.uuid).is_some_and(|&conn| conn != e.conn);
+-                if has != seen || old {
+-                    wrong.push((e.uuid, old, seen.then(|| (e.conn, e.info_now()))));
+-                } else if has {
+-                    sent.insert(e.uuid, e.conn);
+-                }
+-            });
+-            let departed = sent.keys().filter(|uuid| !online.contains(uuid));
+-            wrong.extend(
+-                departed
+-                    .filter(|&uuid| client.then.contains(uuid))
+-                    .map(|&uuid| (uuid, false, None)),
+-            );
++            let current = siderite::Snapshot::get(snapshot, &shared);
++            cause.roster = current.revision;
++            cause.names = current.names_revision;
++            let mut wrong = current.reconcile(&self.sight(g), &client.then, &mut sent);
+             // Its own entry is always there, also while it is held and in no roster.
+             let own = (!client.then.contains(&g.uuid)).then(|| (g.conn, Default::default()));
+             wrong.extend(own.map(|own| (g.uuid, false, Some(own))));
+@@ -277,31 +264,26 @@ impl Hub {
+     /// A change to entries (a latency, a name, a mode) to this hub's clients that have them, and with
+     /// `far` to the other hubs' clients. The roster has it first, for the clients sent an entry later.
+     pub(super) fn update_tab_entries(&self, update: &play::PlayerInfoUpdate, far: bool) {
+-        let whole = crate::lan::Body::shared(C::PlayerInfoUpdate(update.clone()).encode());
+-        let send = |sender: &PlayerSender| {
+-            let listed = sender.tab_list().then;
+-            let mut entries = update.entries.clone();
+-            entries.retain(|e| listed.contains(&e.uuid));
+-            if entries.len() == update.entries.len() {
+-                sender.send_many([whole.clone()]);
+-            } else if !entries.is_empty() {
+-                let actions = update.actions;
+-                let update = play::PlayerInfoUpdate { actions, entries };
+-                sender.send(C::PlayerInfoUpdate(update).encode());
+-            }
+-        };
++        let batch = crate::lan::conn::siderite::TabUpdate::new(update);
+         self.guests
+             .simulation_iter()
+             .filter(|g| g.participates_online() && (g.placed || g.held))
+-            .for_each(|g| send(&g.sender));
++            .for_each(|g| batch.send(&g.sender));
+         if far {
+             let shared = &self.lan.shared;
+             shared.roster_update(update);
+-            let others = self.roster_others_list();
++            let others: Vec<_> = shared
++                .roster
++                .lock()
++                .unwrap()
++                .iter()
++                .filter(|e| self.guest(e.conn).is_none())
++                .map(|e| e.sender.clone())
++                .collect();
+             // A look sends under this lock: one that read the roster before has now sent its entries,
+             // which this follows, or will see that it must start over.
+             let _looks = shared.names.lock().unwrap();
+-            others.iter().for_each(|e| send(&e.sender));
++            others.iter().for_each(|sender| batch.send(sender));
+         }
+     }
+ 
 diff --git a/crates/horizon-client/src/lan/hub/tests.rs b/crates/horizon-client/src/lan/hub/tests.rs
-index f99ff8e4..a757a1ee 100644
+index f99ff8e4..8e6dd532 100644
 --- a/crates/horizon-client/src/lan/hub/tests.rs
 +++ b/crates/horizon-client/src/lan/hub/tests.rs
-@@ -29,6 +29,7 @@ mod main_hand_tests;
+@@ -22,6 +22,7 @@ mod insta_mine_drain_tests;
+ mod joined_tests;
+ mod lag_credit_tests;
+ mod latency_tick_tests;
++mod lava_jump_tests;
+ mod leave_line_tests;
+ mod live_distance_tests;
+ mod live_player_limit_tests;
+@@ -29,6 +30,7 @@ mod main_hand_tests;
  mod may_fly_float_tests;
  mod menu_sync_tests;
  mod move_obstacle_tests;
@@ -1168,6 +2362,196 @@ index 936f54b0..d1b098e3 100644
          });
          let mut events = Vec::new();
          hub.position_change(
+diff --git a/crates/horizon-client/src/lan/mod.rs b/crates/horizon-client/src/lan/mod.rs
+index 35a1e39d..55bf7844 100644
+--- a/crates/horizon-client/src/lan/mod.rs
++++ b/crates/horizon-client/src/lan/mod.rs
+@@ -68,6 +68,7 @@ mod recording;
+ mod registry_names;
+ mod restart;
+ pub mod scoreboard;
++mod siderite;
+ mod solids;
+ mod sound_order;
+ mod terrain_view;
+@@ -1205,9 +1206,10 @@ impl Shared {
+         if places.is_empty() {
+             return;
+         }
++        let lookup = siderite::by_connection(places);
+         let mut roster = self.roster.lock().unwrap();
+         for e in roster.iter_mut() {
+-            if let Some((_, place)) = places.iter().find(|(conn, _)| *conn == e.conn)
++            if let Some(place) = lookup(e.conn)
+                 && e.place.as_ref() != Some(place)
+             {
+                 e.place = Some(place.clone());
+@@ -1271,6 +1273,11 @@ impl Shared {
+         let mut roster = self.roster.lock().unwrap();
+         match roster.iter_mut().find(|e| e.conn == entry.conn) {
+             Some(e) => {
++                // Invalidate a tab snapshot when a replacement changes any
++                // of its inputs. Position and scoreboard edits are independent.
++                let changed = e.uuid != entry.uuid
++                    || e.info != entry.info
++                    || !Arc::ptr_eq(&e.latency, &entry.latency);
+                 let kept = e.scoreboard.take();
+                 let place = e.place.take();
+                 *e = entry;
+@@ -1278,6 +1285,9 @@ impl Shared {
+                 if e.place.is_none() {
+                     e.place = place;
+                 }
++                if changed {
++                    self.roster_revision.fetch_add(1, Ordering::Release);
++                }
+             }
+             // A hub that lost its players (the watchdog) or still handles a leave can't bring one back.
+             None if entry.sender.has_left() => {}
+@@ -1331,6 +1341,11 @@ impl Shared {
+     /// Brings the entries `update` changes up to date, before anyone is told: who is sent an entry from
+     /// now on gets it as it is. The latency is always read anew ([`RosterEntry::info_now`]).
+     fn roster_update(&self, update: &play::PlayerInfoUpdate) {
++        // A latency-only update has no stored fields. Each entry reads its
++        // connection's atomic latency, so no roster write or scan is needed.
++        if update.actions == 16 {
++            return;
++        }
+         let mut roster = self.roster.lock().unwrap();
+         let mut changed = false;
+         for new in &update.entries {
+diff --git a/crates/horizon-client/src/lan/playerdata.rs b/crates/horizon-client/src/lan/playerdata.rs
+index 7a4a3afd..021a6d78 100644
+--- a/crates/horizon-client/src/lan/playerdata.rs
++++ b/crates/horizon-client/src/lan/playerdata.rs
+@@ -555,6 +555,7 @@ pub fn write_fenced(
+ /// An immutable player snapshot. Compression and all filesystem work belong to
+ /// the writer; native callbacks are delivered by the server after completion.
+ struct Snapshot {
++    records: Option<WriteRecords>,
+     uuid: u128,
+     name: String,
+     file: PathBuf,
+@@ -563,6 +564,8 @@ struct Snapshot {
+     abandoned: Option<Arc<AtomicBool>>,
+ }
+ 
++type WriteRecords = Box<dyn FnOnce(Option<&AtomicBool>) + Send>;
++
+ pub struct SavedPlayer {
+     pub uuid: u128,
+     pub name: String,
+@@ -570,6 +573,9 @@ pub struct SavedPlayer {
+ 
+ fn write_snapshot(snapshot: Snapshot) -> Result<SavedPlayer, String> {
+     let abandoned = snapshot.abandoned.as_deref();
++    if let Some(write) = snapshot.records {
++        write(abandoned);
++    }
+     write_fenced(&snapshot.file, snapshot.tag, snapshot.durable, abandoned)
+         .map(|()| SavedPlayer {
+             uuid: snapshot.uuid,
+@@ -607,7 +613,29 @@ impl Autosaves {
+ 
+     /// Observe a seal only after an active provenance save has written the same view.
+     pub fn enqueue_disk(&mut self, guest: &Guest, world: &Path, provenance: bool) -> bool {
++        self.enqueue_inner(guest, world, provenance, None)
++    }
++
++    /// Include the immutable statistics and advancement writes in the same FIFO
++    /// and logout barrier as the player file. The caller supplies fenced writes.
++    pub fn enqueue_with_records(
++        &mut self,
++        guest: &Guest,
++        world: &Path,
++        write: impl FnOnce(Option<&AtomicBool>) + Send + 'static,
++    ) {
++        self.enqueue_inner(guest, world, false, Some(Box::new(write)));
++    }
++
++    fn enqueue_inner(
++        &mut self,
++        guest: &Guest,
++        world: &Path,
++        provenance: bool,
++        records: Option<WriteRecords>,
++    ) -> bool {
+         let snapshot = Snapshot {
++            records,
+             uuid: guest.uuid,
+             name: guest.name.clone(),
+             file: path(world, guest.uuid),
+diff --git a/crates/horizon-client/src/lan/playerdata/tests.rs b/crates/horizon-client/src/lan/playerdata/tests.rs
+index fe5c6cd5..cf65e59b 100644
+--- a/crates/horizon-client/src/lan/playerdata/tests.rs
++++ b/crates/horizon-client/src/lan/playerdata/tests.rs
+@@ -248,6 +248,31 @@ fn world(name: &str) -> PathBuf {
+     dir
+ }
+ 
++#[test]
++fn region_player_records_share_logout_barrier() {
++    let dir = world("region-player-records");
++    std::fs::create_dir_all(&dir).unwrap();
++    let records = dir.join("records");
++    let mut saves = Autosaves::default();
++    for (item, count) in [("minecraft:diamond", 5), ("minecraft:iron_ingot", 7)] {
++        let path = records.clone();
++        saves.enqueue_with_records(&holding(12, item, count), &dir, move |_| {
++            std::fs::write(path, item).unwrap();
++        });
++    }
++    let (_, ok) = saves.save_after(&holding(12, "minecraft:emerald", 9), &dir);
++    assert!(ok);
++    assert_eq!(
++        std::fs::read_to_string(&records).unwrap(),
++        "minecraft:iron_ingot"
++    );
++    let mut loaded = guest();
++    loaded.uuid = 12;
++    assert!(load(&mut loaded, &dir, &Default::default()));
++    assert_eq!(first_item(&loaded), Some(("minecraft:emerald", 9)));
++    std::fs::remove_dir_all(dir).unwrap();
++}
++
+ #[test]
+ fn autosaves_keep_snapshots_and_order_before_logout() {
+     let dir = world("async-batch");
+diff --git a/crates/horizon-client/src/lan/prediction.rs b/crates/horizon-client/src/lan/prediction.rs
+index 58ca0cbc..5ea478e4 100644
+--- a/crates/horizon-client/src/lan/prediction.rs
++++ b/crates/horizon-client/src/lan/prediction.rs
+@@ -234,6 +234,8 @@ fn within_tolerance(off: [f64; 3], tolerance: f64, state: u8) -> bool {
+     water && off[0].hypot(off[2]) <= tolerance && off[1].abs() <= tolerance + WATER_SLACK
+ }
+ 
++mod crowd;
++
+ /// Whether the block at `block` is near enough a player at `at` to change its next moves, `slack`
+ /// blocks farther for a fast one (see [`slack`]).
+ pub fn near(at: [f64; 3], block: [i32; 3], slack: f64) -> bool {
+diff --git a/crates/horizon-client/src/mobs/spawn_selection.rs b/crates/horizon-client/src/mobs/spawn_selection.rs
+index 0e8effd2..3d89c31d 100644
+--- a/crates/horizon-client/src/mobs/spawn_selection.rs
++++ b/crates/horizon-client/src/mobs/spawn_selection.rs
+@@ -31,6 +31,7 @@ use std::{
+ 
+ pub use crate::biome::{SpawnCost, parse_costs, parse_entries};
+ 
++mod crowd;
+ mod parallel;
+ pub use parallel::{Lane, Member, Pack, commit};
+ 
+@@ -1256,6 +1257,9 @@ impl SpawnState {
+                     && i64::from(self.player_counts[i][category.index()]) < max
+             });
+         }
++        if self.local_cap_available(category, cx, cz, max) {
++            return true;
++        }
+         let near = self.players_near(cx, cz);
+         self.near_list[near]
+             .iter()
 diff --git a/crates/horizon-client/src/motion.rs b/crates/horizon-client/src/motion.rs
 index a2592acc..cff3b4f3 100644
 --- a/crates/horizon-client/src/motion.rs
@@ -1318,6 +2702,22 @@ index e0af475e..a9271921 100644
  # horizon-client/client-lib-default: one build of the game whether or not horizon-client-lib is also named.
  default = ["audio", "controllers", "horizon-extras", "horizon-client/client-lib-default"]
  audio = ["horizon-client/audio"]
+diff --git a/crates/horizon-gameplay/src/stats.rs b/crates/horizon-gameplay/src/stats.rs
+index dad38406..a048c0f7 100644
+--- a/crates/horizon-gameplay/src/stats.rs
++++ b/crates/horizon-gameplay/src/stats.rs
+@@ -375,6 +375,11 @@ impl Stats {
+     pub fn write(&self, path: &Path) {
+         self.write_fenced(path, None);
+     }
++    /// An async writer must also preserve a file that failed to load.
++    pub fn snapshot_for_save(&self) -> Option<serde_json::Value> {
++        (!self.read_failed).then(|| self.to_json())
++    }
++
+     /// [`Self::write`], unless the game that writes is `abandoned` by the time the file would be replaced.
+     pub fn write_fenced(&self, path: &Path, abandoned: Option<&AtomicBool>) {
+         if !self.read_failed
 diff --git a/crates/horizon-items/src/item_data.rs b/crates/horizon-items/src/item_data.rs
 index 2be11ed9..3dd573ba 100644
 --- a/crates/horizon-items/src/item_data.rs

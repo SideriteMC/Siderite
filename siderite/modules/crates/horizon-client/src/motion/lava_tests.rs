@@ -84,14 +84,15 @@ fn a_glide_in_lava_travels_like_a_glide() {
     );
     w.player_travel(Vec3::ZERO).unwrap();
     assert!(w.player.fall_flying);
-    // The same bits a_glide_tick_matches_vanilla_to_the_bit expects in air.
+    // The airborne climb in a_glide_tick_matches_vanilla_to_the_bit.
+    // 26.4.1 rounds the sine and cosine table indices to nearest.
     let v = w.player.velocity;
     assert_eq!(
         [v.x.to_bits(), v.y.to_bits(), v.z.to_bits()],
         [
-            0x3fd2_0750_bb9c_308e,
-            0xbfce_177a_a476_8fa8,
-            0x3ff1_3a5d_8654_8dc8,
+            0x3fd2_0768_85dc_db49,
+            0xbfce_170f_dd67_2ef1,
+            0x3ff1_3a5d_5426_9742,
         ],
         "glide travel in lava: {v:?}"
     );

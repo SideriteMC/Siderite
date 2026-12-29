@@ -140,6 +140,21 @@ fn verify_server(
         "test",
         &["-p", "horizon-items", "--lib", "a_potion_named_item_id"],
     )?;
+    // Keep the load clients and report reader compatible with the same pin.
+    cargo(
+        "test",
+        &[
+            "-p",
+            "horizon-bots",
+            "-p",
+            "horizon-perf-format",
+            "--bin",
+            "horizon-bots",
+            "--example",
+            "crowd-report",
+            "build::",
+        ],
+    )?;
     cargo(
         "test",
         &[
@@ -150,7 +165,24 @@ fn verify_server(
             "--no-default-features",
             "--lib",
             "--",
+            "--include-ignored",
             "streaming::admission::",
+            "world::modified::",
+            "lan::siderite::",
+            "tab_sync_tests::",
+            "lan::conn::siderite::",
+            "lan::conn::lifecycle::",
+            "region_player_records_share_logout_barrier",
+            "autosaves_keep_snapshots_and_order_before_logout",
+            "autosave_failures_recover_and_drop_drains_writes",
+            "latency_tick_tests::",
+            "vanish_leaks_tests::",
+            "shared_frames_are_the_frames_compressed_here",
+            "spawn_selection::crowd::",
+            "few_players_cap_like_many",
+            "lava_jump_tests::",
+            "motion::tests::lava_tests::",
+            "a_glide_tick_matches_vanilla_to_the_bit",
             "clock::siderite::",
             "tps_commands_are_always_in_the_network_tree",
             "a_lagged_tick_batch_does_not_teleport_a_fast_flyer_back",

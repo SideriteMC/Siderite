@@ -7,12 +7,19 @@ can join with a vanilla client. The server builds on a pinned revision of
 - Check latency with `/ping` and toggle your own health display with `/tpsbar`.
   Admins can use `/tps` or toggle bars for other players. Region-threaded servers
   retain Horizon's per-region TPS report. `/mspt` remains available.
+- [Measure a crowded server](siderite/README.md#testing-large-player-counts)
+  with up to 1,000 active protocol clients. Check individual region timings
+  as well as global TPS when players are in separate areas.
 - [Install TOML plugins or write Rust plugins](docs/plugins.md). Run
   `siderite-plugin check plugins` before using `splugins reload` in the console.
 - Parallel ticking defaults to on. Terrain admission adapts to tick time,
   large autosaves spread chunk work over several ticks and fast flight accounts
-  for slow server ticks. Elytra can glide in lava. Legacy potion IDs are repaired
-  when reading and saving inventories.
+  for slow server ticks. Legacy potion IDs are repaired when reading and saving
+  inventories.
+- To start gliding in lava with a vanilla client, equip a usable Elytra and
+  press jump while off the ground in lava. If you're already holding jump,
+  release it and press it again. Water and levitation still prevent takeoff.
+  Vanilla clients still use fluid movement until you leave the lava.
 - Horizon supplies the optional [item ledger](https://github.com/horizon-rust/horizon/blob/main/docs/antidupe.md),
   backups, web panel and chat, player and world hooks.
 

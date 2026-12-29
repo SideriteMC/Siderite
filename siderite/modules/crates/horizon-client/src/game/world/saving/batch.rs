@@ -23,7 +23,15 @@ impl Game<'_> {
             } else {
                 dirty.saturating_sub(self.autosave_remaining)
             };
-            let cap = autosave_batch_limit(self.save.active_chunk_writes(), growth);
+            let queued = self.save.active_chunk_writes();
+            let cap = autosave_batch_limit(queued, growth);
+            if cap == 0 && dirty != 0 {
+                // Don't block the tick on SaveDir's writer barrier. Leave all
+                // keys dirty. The ordinary full transaction still runs by
+                // tick 100, or immediately on a flush or shutdown.
+                self.autosave_remaining = dirty;
+                return Ok(false);
+            }
             if dirty > cap {
                 self.admit_level_save()?;
                 self.sync_dirty_tick_chunks();
@@ -31,7 +39,9 @@ impl Game<'_> {
                 let mut keys: Vec<_> = self.world.modified.iter().copied().collect();
                 if save_batch(&mut keys, Some(cap)) {
                     self.save_moved_items(|_, _, _| true);
-                    self.queue_snapshot_batch(&keys, &FxHashSet::default(), false)?;
+                    horizon_client::spans::time("siderite_autosave_batch", || {
+                        self.queue_snapshot_batch(&keys, &FxHashSet::default(), false)
+                    })?;
                     self.autosave_remaining = self.world.modified.len();
                     return Ok(false);
                 }
@@ -41,21 +51,23 @@ impl Game<'_> {
     }
 }
 
-/// Hard ceiling for a pass even when more chunks change than can be written.
+// Keep ordinary snapshot work small enough to leave room for gameplay.
+// Aim to drain a backlog of 3,200 chunks within the 100-tick window.
+const NORMAL_BATCH: usize = 32;
 const AUTOSAVE_PASS_CHUNKS: usize = 2048;
 
-/// Leave a quarter of the queue for unloads. A batch that fills it blocks
-/// the next ordinary save on the writer. On a busy world, also cover the
-/// new dirt since the last pass so this drain can still reach the player
-/// and entity sweep while players are exploring.
+/// Once the queue approaches its blocking threshold, let the workers catch
+/// up before another submission. The writer admits a batch at a time.
 fn autosave_batch_limit(queued: usize, growth: usize) -> usize {
     let capacity = horizon_client::save::MAX_ASYNC_CHUNK_WRITES;
     let reserve = capacity / 4;
-    capacity
-        .saturating_sub(reserve)
-        .saturating_sub(queued)
-        .max(growth.saturating_add(reserve))
-        .min(AUTOSAVE_PASS_CHUNKS)
+    if queued >= capacity - reserve {
+        return 0;
+    }
+    // Under sustained exploration, cover new edits plus a share of the
+    // backlog. Only a growing backlog needs more than the normal batch.
+    let extra = growth.min(reserve).max(NORMAL_BATCH);
+    growth.saturating_add(extra).min(AUTOSAVE_PASS_CHUNKS)
 }
 
 #[test]
@@ -72,6 +84,23 @@ fn autosave_drain_keeps_space_for_unloads_and_finishes_under_sustained_edits() {
     }
     assert_eq!(dirty, 0);
     assert_eq!(autosave_batch_limit(0, usize::MAX), AUTOSAVE_PASS_CHUNKS);
+}
+
+#[test]
+fn a_backlogged_writer_pauses_then_resumes_in_small_batches() {
+    let capacity = horizon_client::save::MAX_ASYNC_CHUNK_WRITES;
+    assert_eq!(autosave_batch_limit(capacity, 0), 0);
+    assert_eq!(autosave_batch_limit(capacity - 1, 200), 0);
+    let mut dirty = 640;
+    let mut passes = 0;
+    while dirty > 0 && passes < 100 {
+        let n = autosave_batch_limit(0, 0).min(dirty);
+        assert!(n + 64 < capacity / 2);
+        dirty -= n;
+        passes += 1;
+    }
+    assert_eq!(dirty, 0);
+    assert!(passes > 2);
 }
 
 /// Keep the same lexicographically first chunks as a full sort, but only

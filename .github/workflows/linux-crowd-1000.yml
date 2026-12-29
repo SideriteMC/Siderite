@@ -1,0 +1,126 @@
+name: Siderite Linux 1000-client test
+
+on:
+  push:
+    branches: [codex/siderite-linux-crowd-1000-20261230]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: siderite-linux-crowd
+  cancel-in-progress: false
+
+jobs:
+  benchmark:
+    runs-on: blacksmith-8vcpu-ubuntu-2404
+    timeout-minutes: 140
+    env:
+      CARGO_BUILD_JOBS: "5"
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_FAST_DEBUG: "0"
+      CARGO_PROFILE_FAST_STRIP: debuginfo
+      RUSTFLAGS: -Zthreads=2 -Ctarget-cpu=native
+      RUSTC_BOOTSTRAP: "1"
+      HORIZON_NO_AUDIO: "1"
+      HORIZON_LAUNCHER_NO_SELF_UPDATE: "1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          submodules: true
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec
+        with:
+          toolchain: "1.100.0"
+      - name: Set up headless test directories
+        run: |
+          echo "CARGO_TARGET_DIR=$RUNNER_TEMP/siderite-target" >> "$GITHUB_ENV"
+          mkdir -p "$RUNNER_TEMP/siderite-benchmark" "$RUNNER_TEMP/siderite-input"
+          {
+            uname -a
+            lscpu
+            free -h
+            rustc -Vv
+            printf '\nHorizon pin\n'
+            git -C horizon rev-parse HEAD
+            printf '\nSiderite commit\n'
+            git rev-parse HEAD
+          } > "$RUNNER_TEMP/siderite-benchmark/host.txt"
+          sudo apt-get -qq update
+          sudo apt-get -qq install --no-install-recommends python3-psutil libxkbcommon0
+      - name: Download official server inputs into scratch
+        run: |
+          cd "$RUNNER_TEMP/siderite-input"
+          # Reuse the installer's Java and checksum-checked resource downloads.
+          unset PREFIX
+          source <(sed '/^prepare_payload() {$/,$d' "$GITHUB_WORKSPACE/install.sh")
+          prepare_java x64
+          prepare_assets
+          echo "JAVA_HOME=$JAVA_HOME" >> "$GITHUB_ENV"
+          echo "$JAVA_HOME/bin" >> "$GITHUB_PATH"
+      - id: build
+        name: Build the pinned engine, load clients and report reader
+        run: |
+          cargo run --locked -- workspace
+          cargo fmt --all -- --check
+          /usr/bin/python3 -m unittest tests.test_crowd_bench
+          cd target/siderite
+          cargo build --locked --profile fast --no-default-features \
+            --features horizon-game/upstream-parallel-mobs \
+            -p horizon-game -p horizon-bots -p horizon-prepare
+          cargo build --locked --profile fast -p horizon-perf-format --example crowd-report
+          sha256sum "$CARGO_TARGET_DIR"/fast/{horizon-client,horizon-bots,horizon-prepare,examples/crowd-report} \
+            >> "$RUNNER_TEMP/siderite-benchmark/host.txt"
+      - name: Prepare the disposable server and run two natural autosaves
+        env:
+          HORIZON_SERIAL_TICK: all
+          HORIZON_SAVE_THREADS: "1"
+          RAYON_NUM_THREADS: "5"
+        run: |
+          input="$RUNNER_TEMP/siderite-input"
+          bin="$CARGO_TARGET_DIR/fast"
+          run_dir="$RUNNER_TEMP/siderite-captures"
+          report="$RUNNER_TEMP/siderite-benchmark"
+          mkdir -p "$run_dir"
+          "$bin/horizon-prepare" --prepare --root "$GITHUB_WORKSPACE/horizon" \
+            --minecraft-dir "$input/minecraft" --server-jar "$input/server.jar" --output "$input/prepared" \
+            2>&1 | tee "$report/prepare.log"
+          bot_cpus=$(/usr/bin/python3 -c 'import os; print(",".join(map(str, sorted(os.sched_getaffinity(0))[:2])))')
+          /usr/bin/python3 -u tools/crowd_bench.py --accept-eula \
+            --engine "$bin/horizon-client" --bots "$bin/horizon-bots" \
+            --analyzer "$bin/examples/crowd-report" --resources "$input/prepared" --output "$run_dir" \
+            --players 1000 --areas 12 --bot-cpus "$bot_cpus" --join-every .215 \
+            --warmup 45 --movement reminder --distance 2 --seconds 510 \
+            --autosave-checkpoints 105,405 --verify-logout 2>&1 | tee "$report/driver.log"
+        shell: bash
+      - name: Retain reports and logs
+        if: always()
+        run: |
+          report="$RUNNER_TEMP/siderite-benchmark"
+          mkdir -p "$report"
+          shopt -s nullglob
+          for run in "$RUNNER_TEMP/siderite-captures"/crowd-*; do
+            for evidence in summary.json bots.json server.log bots.log; do
+              if [[ -f "$run/$evidence" ]]; then cp "$run/$evidence" "$report/"; fi
+            done
+            for capture in "$run"/reports/*.hzperf; do cp "$capture" "$report/"; done
+          done
+          git -C horizon diff --exit-code HEAD
+          test -z "$(git -C horizon status --porcelain)"
+      - name: Test mass logout backpressure and player save ordering
+        if: steps.build.outcome == 'success' && !cancelled()
+        working-directory: target/siderite
+        run: |
+          cargo test --locked --profile fast --no-default-features -p horizon-client-lib --lib -- \
+            a_departing_crowd_can_publish_while_the_reserved_slot_is_occupied \
+            play_conn_left_sends_over_budget_and_releases_deferred_undrained_bytes \
+            region_player_records_share_logout_barrier \
+            autosaves_keep_snapshots_and_order_before_logout \
+            autosave_failures_recover_and_drop_drains_writes
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: siderite-linux-crowd-1000
+          path: ${{ runner.temp }}/siderite-benchmark/
+          retention-days: 14
+          if-no-files-found: error
