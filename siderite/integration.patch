@@ -1655,6 +1655,19 @@ index c5ffa076..d7c84ae3 100644
            "path": "",
            "resources": "",
            "restart_on_crash": true
+diff --git a/docs/api/server-reference.md b/docs/api/server-reference.md
+index 574cd1da..13dd79e0 100644
+--- a/docs/api/server-reference.md
++++ b/docs/api/server-reference.md
+@@ -147,7 +147,7 @@ Any other server.properties key, spelled as vanilla spells it, for example: spaw
+ | `resources` | `""` |  | the prepared game files; empty: resources/ here, else the usual places |
+ | `restart_on_crash` | `true` |  | start the game again when it crashes |
+ | `low_memory` | `false` |  | true: no transparent huge pages, ~60 MB less idle for ~1 % more tick time |
+-| `parallel_tick` | `false` |  | true: the tick shares its work among helper threads; "auto": it decides (docs/hosting.md) |
++| `parallel_tick` | `true` |  | true: the tick shares its work among helper threads; "auto": it decides (docs/hosting.md) |
+ 
+ ### `[backups]`
+ 
 diff --git a/docs/hosting.md b/docs/hosting.md
 index 84057f51..e9bcfed7 100644
 --- a/docs/hosting.md
