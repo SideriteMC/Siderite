@@ -26,9 +26,11 @@ impl Game<'_> {
             let cap = autosave_batch_limit(self.save.active_chunk_writes(), growth);
             if dirty > cap {
                 self.admit_level_save()?;
+                self.sync_dirty_tick_chunks();
                 self.restore_failed_chunks();
                 let mut keys: Vec<_> = self.world.modified.iter().copied().collect();
                 if save_batch(&mut keys, Some(cap)) {
+                    self.save_moved_items(|_, _, _| true);
                     self.queue_snapshot_batch(&keys, &FxHashSet::default(), false)?;
                     self.autosave_remaining = self.world.modified.len();
                     return Ok(false);

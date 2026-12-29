@@ -153,6 +153,7 @@ fn verify_server(
             "streaming::admission::",
             "clock::siderite::",
             "tps_commands_are_always_in_the_network_tree",
+            "a_lagged_tick_batch_does_not_teleport_a_fast_flyer_back",
         ],
     )?;
     cargo(

@@ -123,7 +123,7 @@ index 0b8b9931..d9d2fd2c 100644
  struct Segment {
      generation: u64,
 diff --git a/crates/horizon-client-render/src/streaming.rs b/crates/horizon-client-render/src/streaming.rs
-index 11ac43eb..8a0718c5 100644
+index 11ac43eb..401ec435 100644
 --- a/crates/horizon-client-render/src/streaming.rs
 +++ b/crates/horizon-client-render/src/streaming.rs
 @@ -1232,6 +1232,7 @@ pub struct PlanResume {
@@ -258,21 +258,22 @@ index 11ac43eb..8a0718c5 100644
          // Finalize chunks whose neighbourhood is decorated.
          if !self.protos.is_empty() {
              let mut finalize = std::mem::take(&mut self.finalize_scratch);
-@@ -3717,6 +3760,13 @@ impl Streaming {
+@@ -3717,8 +3760,13 @@ impl Streaming {
                      present_protos(&self.protos, self.ready.columns())
                          .filter(|&key| self.finishable(&ranges, world, key)),
                  );
-+                let cap = self.finalize_per_update;
-+                if finalize.len() > cap {
-+                    finalize
-+                        .select_nth_unstable_by_key(cap, |&(x, z)| (ranges.priority(x, z), x, z));
-+                    self.waiting_to_finish = finalize.len() - cap;
-+                    finalize.truncate(cap);
-+                }
++                admission::prioritize(&mut finalize, self.finalize_per_update, |(x, z)| {
++                    ranges.priority(x, z)
++                });
              }
-             for (x, z) in finalize.drain(..) {
+-            for (x, z) in finalize.drain(..) {
++            let take = finalize.len().min(self.finalize_per_update);
++            self.waiting_to_finish = finalize.len() - take;
++            for (x, z) in finalize.drain(..take) {
                  let proto = self
-@@ -3750,6 +3800,11 @@ impl Streaming {
+                     .protos
+                     .remove(&(x, z))
+@@ -3750,6 +3798,11 @@ impl Streaming {
          // vanilla's order: decoration is order dependent where write regions
          // overlap (see `DecorationOrder`).
          let workers = self.workers;
@@ -284,7 +285,7 @@ index 11ac43eb..8a0718c5 100644
          if self.decorates && self.order_area != Some((self.center, self.radius)) {
              let (decorated, chunks) = (&self.decorated, &world.chunks);
              // The render distance is the server view distance in singleplayer.
-@@ -3770,7 +3825,7 @@ impl Streaming {
+@@ -3770,7 +3823,7 @@ impl Streaming {
              };
              retain_decoration_order(&mut self.decoration_order, &ranges, &self.protos);
          }
@@ -293,7 +294,19 @@ index 11ac43eb..8a0718c5 100644
              // A wanted chunk holds back higher-ranked ones only if it can be
              // decorated: its 3x3 neighbourhood is (or will be) generated as
              // protos, none of them already final. A failed neighbour is none
-@@ -3827,7 +3882,7 @@ impl Streaming {
+@@ -3819,6 +3872,11 @@ impl Streaming {
+             };
+             self.decoration_order = order;
+             self.ready.looked_at();
++            // The pregeneration band narrows the next scan to changed columns.
++            // Requeue ready columns left out of this update's finish budget.
++            for key in self.finalize_scratch.drain(..) {
++                self.ready.keep(key);
++            }
+             if !wanted.is_empty() {
+                 // Most wanted chunks are blocked, and the same neighbours are
+                 // asked about for each of them: what `waits_for` says is kept for
+@@ -3827,7 +3885,7 @@ impl Streaming {
                  // took most of the thread that runs it while the world loaded.
                  let waiting: std::cell::RefCell<FxHashMap<(i32, i32), bool>> = Default::default();
                  while let Some(std::cmp::Reverse((_, x, z))) = wanted.pop() {
@@ -302,7 +315,7 @@ index 11ac43eb..8a0718c5 100644
                          self.ready.keep((x, z));
                          for std::cmp::Reverse((_, x, z)) in wanted.drain() {
                              self.ready.keep((x, z));
-@@ -3904,7 +3959,7 @@ impl Streaming {
+@@ -3904,7 +3962,7 @@ impl Streaming {
              "a chunk that can be decorated was not looked at"
          );
          hz_laps.lap("st_decorate");
@@ -311,7 +324,15 @@ index 11ac43eb..8a0718c5 100644
          hz_laps.lap("st_generate");
          // Lighting once all neighbours exist, nearest first and only as
          // much of it as the workers can chew. Vanilla's light engine also
-@@ -4509,6 +4564,9 @@ impl Streaming {
+@@ -4418,6 +4476,7 @@ impl Streaming {
+         self.light_backlog.shrink_to_fit();
+         self.light_raced.shrink_to_fit();
+         self.deferred.shrink_to_fit();
++        self.admission_backlog.shrink_to_fit();
+         self.received_scratch.shrink_to_fit();
+         self.finalize_scratch.shrink_to_fit();
+         self.light_scratch.shrink_to_fit();
+@@ -4509,6 +4568,9 @@ impl Streaming {
      /// The result `wait` already took out of the mailbox, if a save waits for it (`save_waits`):
      /// the first deferred one, as `wait` takes none while there are any.
      fn deferred_for_save(&mut self) -> Option<Done> {
@@ -321,7 +342,7 @@ index 11ac43eb..8a0718c5 100644
          let waited_for = matches!(
              self.deferred.first()?,
              Done::Decorated(..) | Done::Generated(..) | Done::Saved(..) | Done::LightView(..)
-@@ -5132,12 +5190,14 @@ impl Streaming {
+@@ -5132,12 +5194,14 @@ impl Streaming {
      }
      /// Whether at least one finished worker job is waiting to be adopted.
      pub fn has_done(&self) -> bool {
@@ -1122,6 +1143,31 @@ index 3474ed1f..0110e6d9 100644
      if fail {
          let unobstructed = no_world_collision(
              world,
+diff --git a/crates/horizon-client/src/lan/hub/tests.rs b/crates/horizon-client/src/lan/hub/tests.rs
+index f99ff8e4..a757a1ee 100644
+--- a/crates/horizon-client/src/lan/hub/tests.rs
++++ b/crates/horizon-client/src/lan/hub/tests.rs
+@@ -29,6 +29,7 @@ mod main_hand_tests;
+ mod may_fly_float_tests;
+ mod menu_sync_tests;
+ mod move_obstacle_tests;
++mod moved_too_quickly_tests;
+ mod ordered_inbox_tests;
+ mod pending_move_bound_tests;
+ mod pending_move_scope_tests;
+diff --git a/crates/horizon-client/src/lan/hub/tests/impulse_grace_tests.rs b/crates/horizon-client/src/lan/hub/tests/impulse_grace_tests.rs
+index 936f54b0..d1b098e3 100644
+--- a/crates/horizon-client/src/lan/hub/tests/impulse_grace_tests.rs
++++ b/crates/horizon-client/src/lan/hub/tests/impulse_grace_tests.rs
+@@ -60,6 +60,8 @@ fn a_wind_charged_guest_is_not_sent_back_for_moving_wrongly() {
+         hub.guests.update(0, |g| {
+             g.position = start;
+             g.motion = Some(Box::new(body));
++            // The joined guest has received the chunk containing this wall.
++            g.sent_chunks.insert((0, 0));
+         });
+         let mut events = Vec::new();
+         hub.position_change(
 diff --git a/crates/horizon-client/src/motion.rs b/crates/horizon-client/src/motion.rs
 index a2592acc..cff3b4f3 100644
 --- a/crates/horizon-client/src/motion.rs
@@ -1596,6 +1642,19 @@ index 850a043b..480ec46f 100644
      let install = Install::required()?;
      let previous = install.previous().ok_or(
          "no release to go back to: this install hasn't been updated, or the one before is gone",
+diff --git a/crates/horizon-server/testdata/api-v1-config.json b/crates/horizon-server/testdata/api-v1-config.json
+index c5ffa076..d7c84ae3 100644
+--- a/crates/horizon-server/testdata/api-v1-config.json
++++ b/crates/horizon-server/testdata/api-v1-config.json
+@@ -21,7 +21,7 @@
+         },
+         "engine": {
+           "low_memory": false,
+-          "parallel_tick": false,
++          "parallel_tick": true,
+           "path": "",
+           "resources": "",
+           "restart_on_crash": true
 diff --git a/docs/hosting.md b/docs/hosting.md
 index 84057f51..e9bcfed7 100644
 --- a/docs/hosting.md

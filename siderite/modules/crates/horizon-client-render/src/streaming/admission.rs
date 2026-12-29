@@ -67,9 +67,32 @@ pub(super) fn next_result<T>(
     None
 }
 
+/// Partition without dropping the deferred tail. It must still be considered
+/// when the next pregeneration scan is restricted to changed columns.
+pub(super) fn prioritize(
+    columns: &mut [(i32, i32)],
+    cap: usize,
+    priority: impl Fn((i32, i32)) -> i64,
+) {
+    if columns.len() > cap {
+        columns.select_nth_unstable_by_key(cap, |&key| (priority(key), key));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bounded_finish_keeps_every_deferred_column_for_the_next_scan() {
+        let mut columns = vec![(3, 0), (1, 0), (0, 0), (-1, 0)];
+        prioritize(&mut columns, 2, |(x, _)| i64::from(x.abs()));
+        let mut now = columns.drain(..2).collect::<Vec<_>>();
+        now.sort_unstable();
+        assert_eq!(now, [(-1, 0), (0, 0)]);
+        prioritize(&mut columns, 1, |(x, _)| i64::from(x.abs()));
+        assert_eq!(columns, [(1, 0), (3, 0)]);
+    }
 
     #[derive(Debug, PartialEq, Eq)]
     enum Completion {
