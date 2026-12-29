@@ -1,160 +1,137 @@
-<p align="center">
-  <img src="launch/siderite.svg" alt="" width="96">
-</p>
-<h1 align="center">Siderite</h1>
-<p align="center">
-  A Minecraft Java Edition <strong>26.4</strong> dedicated server in Rust.<br>
-  Join with the vanilla client. Run the server without a JVM.
-</p>
-<p align="center">
-  <a href="#windows-11">Windows 11</a> ·
-  <a href="#linux-and-macos">Linux and macOS</a> ·
-  <a href="BENCHMARKS.md">Benchmarks</a> ·
-  <a href="KNOWN-GAPS.md">Known gaps</a> ·
-  <a href="CHANGELOG.md">Changelog</a>
-</p>
+# Siderite
 
-Siderite is [CocofireHD](https://github.com/CocofireHD)'s server-focused fork of
-[Horizon](https://github.com/horizon-rust/horizon). The Rust engine runs the world. A second
-program manages the console, backups, configuration and a local web panel. Players need no
-special launcher or client mod.
+This branch builds the **Minecraft Java Edition 26.4.1 dedicated server** from
+[Horizon](https://github.com/horizon-rust/horizon). Siderite pins one upstream
+commit and verifies its three server programs together. Players connect with a
+matching vanilla client.
 
-- **Explore together.** The server queues new terrain as tick times rise and spreads mob spawning
-  across worker threads. Check the server with `/tps`, `/tpsbar` and `/ping` in game.
-- **Track duplicated items.** The optional [item ledger](docs/antidupe.md) records stack
-  identities and warns operators about suspicious copies. It starts disabled.
-- **Bring a test world.** This is an early build. Use a copy of your save and keep a separate
-  backup. [Known gameplay and compatibility gaps](KNOWN-GAPS.md) include differences from vanilla.
-- **Customize the server.** Drop [TOML plugins](examples/plugins/) into `plugins/` for commands,
-  chat, rewards, timers and build rules. For custom logic, use the [Rust SDK](docs/plugins.md#rust-plugins).
-  Paper, Bukkit and Spigot JARs cannot run here.
+This is the clean server base. The Siderite plugin SDK, gameplay changes and installers
+on [Siderite main](https://github.com/SideriteMC/Siderite/tree/main) are outside this build.
 
-## Linux quick start for the published 26.3 release
+## Build from source
 
-For **26.4**, [build from source](#linux-and-macos). The one-line installer below still installs 26.3.
-
-Run in an interactive terminal on a recent Ubuntu, Debian or Fedora machine (x86_64 or ARM64) with curl, Bash and root or sudo access. You need to own Minecraft Java Edition. **Running this command accepts the [Minecraft EULA](https://aka.ms/MinecraftEULA).**
-
-```bash
-curl -fsSL https://raw.githubusercontent.com/SideriteMC/Siderite/linux-install/install.sh | bash
-```
-
-The installer downloads Siderite v0.1.3, builds its resource preparer and fetches Minecraft 26.3 files directly from Mojang. Allow several minutes on first start. The server runs in the foreground with account verification on and no whitelist. Wait for `Done`, then connect to `SERVER_IP:25565`. Type `stop` to save and exit. Repeat the command to restart.
-
-Files live in `~/SideriteServer` or `/var/lib/siderite/SideriteServer` when installed as root. The installer does not change firewall rules.
-
-## 50 bots on a desktop
-
-[![Siderite averaged 16.9 ms per tick across three local runs with 50 bots](launch/siderite-benchmark.png)](BENCHMARKS.md)
-
-The bots explored, walked and idled in fresh worlds on a Ryzen 5 7600X. A separate
-90-second profile stayed under 50 ms for all 1,800 ticks. Two exploration bots still
-needed repeated movement corrections. [See the samples and reproduce the test](BENCHMARKS.md).
-
-## Before you start
-
-Install Git, [stable Rust](https://rustup.rs/) (1.95 or later) and a JDK 25 with `javac`.
-On Windows, install the Visual Studio C++ build tools and Windows SDK if Rust asks for them.
-Use a backup copy of any existing world and prepare fresh 26.4 resources before upgrading.
-Launch your own Minecraft Java Edition 26.4 once and have the matching vanilla server JAR ready.
-Java is used to prepare the files. No Mojang files are distributed.
-
-### Windows 11
-
-Run these commands in PowerShell. The example uses a new server folder in your user directory.
-Replace the JAR path with the location of your 26.4 server JAR.
-
-```powershell
-git clone https://github.com/CocofireHD/Siderite.git
-Set-Location Siderite
-$server = Join-Path $HOME 'SideriteServer'
-$bin = Join-Path $server 'bin'
-.\install.ps1 -Prefix $server
-& "$bin\horizon-prepare.exe" --prepare --root "$PWD" --server-jar "$HOME\Downloads\server.jar" --output "$server\resources"
-```
-
-Once preparation succeeds, run the setup wizard. Keep account verification on and add your
-Minecraft name to the whitelist.
-
-```powershell
-Set-Location $server
-.\bin\horizon-server.exe init
-.\bin\horizon-server.exe run
-```
-
-On later starts, open PowerShell in the server folder and run `.\bin\horizon-server.exe run`.
-For a faster development build, add `-Profile fast` to the installer command.
-
-### Create your first plugin
-
-From the server folder, use the plugin CLI installed with the server.
-
-```powershell
-.\bin\siderite-plugin.exe new hello
-.\bin\siderite-plugin.exe check
-```
-
-Start the server and type `/hello` in chat. Edit `plugins/hello.toml`, then use `splugins reload`
-in the console. Read the [plugin guide](docs/plugins.md) before installing third-party plugins.
-Their configured commands run with console privileges.
-
-### Enable duplicate item alerts
-
-Stop the server and back up the world. In the server folder, open `server.toml` and add
-the following section, or edit the existing one. Restart the server and run
-`antidupe status` in the console.
-
-```toml
-[antidupe]
-enabled = true
-mode = "alert"
-```
-
-By default, the ledger tracks unstackable items. See [tracking options and recovery](docs/antidupe.md)
-for tracking valuables, tracing a stack and holding a suspicious item for review.
-
-### Linux and macOS
-
-Run from a terminal with a C/C++ toolchain installed. Replace the server JAR path as needed.
+Install Git, [stable Rust](https://rustup.rs/) 1.95 or newer and a native linker.
+On Windows use the Visual Studio C++ Build Tools and Windows SDK. On Linux and
+macOS install the platform's C/C++ development tools.
 
 ```sh
-git clone https://github.com/CocofireHD/Siderite.git
+git clone --branch readme-only --recurse-submodules https://github.com/SideriteMC/Siderite.git
 cd Siderite
-server="$HOME/SideriteServer"
-PREFIX="$server" sh ./install.sh
-"$server/bin/horizon-prepare" --prepare --root "$PWD" --server-jar "$HOME/Downloads/server.jar" --output "$server/resources"
-cd "$server"
-./bin/horizon-server init
-./bin/horizon-server run
+cargo run --locked -- build
 ```
 
-For a headless host, prepare the files on your desktop and copy the resulting `resources`
-directory to the server folder. Build the two runtime programs for the host's operating system.
+Already cloned? Run `git submodule update --init --checkout -- horizon` after switching
+branches or pulling changes. For an unoptimized local build, run
+`cargo run --locked -- build --dev`. Both build modes run the server tests and
+exercise all three programs. Use the `-debug` folder in the commands below
+when working with a development build.
 
-## Join and manage
+**Windows coverage.** Four loopback network tests fail in isolation on Windows
+at Horizon revision `d46e9fd29e`. One checks control reconnection and three
+check stalled proxy sends. Windows runs the rest of the suite. The four exact
+names are listed in [src/main.rs](src/main.rs). Treat these behaviors as
+unverified on Windows and require the unfiltered Linux CI run before deploying an update.
 
-1. Wait for `Done` in the console. Open **Multiplayer → Direct Connection** in Minecraft 26.4 and
-   connect to `localhost:25565` on the same PC, or enter the host's address and configured port.
-2. In the console, type `list` to check who joined. Type `stop` to save and shut down.
-3. From another terminal in the server folder, use `bin/horizon-server status`,
-   `bin/horizon-server backup` or `bin/horizon-server panel`. Keep the panel on loopback.
-   On Windows use `.\bin\horizon-server.exe` followed by the same command.
+The command prints the verified directory under `dist/<Horizon commit>-release`
+(or `-debug`). It refuses to overwrite an existing build. Keep its three programs
+together. Use a separate directory for the world, configuration and prepared files.
 
-The server writes `server.toml` on first setup. Use the [hosting reference](docs/hosting.md)
-for configuration and the [Dockerfile](packaging/server/Dockerfile) or
-[Pterodactyl egg](packaging/server/pterodactyl-egg-standalone.json) for hosting.
-Upstream's download commands install Horizon. To update a source install of Siderite,
-back up, stop the server, update this checkout and rerun the installer with the same prefix.
+## Start a server
 
-[Report a bug](https://github.com/CocofireHD/Siderite/issues) with your build, client version,
-steps to reproduce and relevant logs. Remove tokens, addresses and personal information first.
+Use your own licensed Minecraft Java Edition 26.4.1 installation, played once,
+the matching vanilla server JAR and JDK 25. Each build includes Horizon's
+exporter sources. Java is only required for preparation.
 
-## Credits and license
+From the Siderite checkout, with the path to your own JAR substituted, run the
+following on Linux or macOS.
+
+```sh
+bin="$PWD/dist/$(git -C horizon rev-parse HEAD)-release"
+server="$HOME/SideriteServer"
+mkdir -p "$server"
+"$bin/horizon-prepare" --prepare --server-jar /path/to/server.jar --output "$server/resources"
+"$bin/horizon-server" --dir "$server" init
+"$bin/horizon-server" --dir "$server" run
+```
+
+In Windows PowerShell, use these commands.
+
+```powershell
+$bin = Join-Path $PWD "dist/$(git -C horizon rev-parse HEAD)-release"
+$server = Join-Path $HOME 'SideriteServer'
+New-Item -ItemType Directory -Force -Path $server | Out-Null
+& "$bin/horizon-prepare.exe" --prepare --server-jar "$HOME/Downloads/server.jar" --output "$server/resources"
+& "$bin/horizon-server.exe" --dir $server init
+& "$bin/horizon-server.exe" --dir $server run
+```
+
+Review the [Minecraft EULA](https://aka.ms/MinecraftEULA) at setup. Leave account
+verification on and add your account to the whitelist. Once the server reports
+`Done`, join at `localhost:25565` if you kept the default port. Type `stop` to
+save and shut down. For subsequent starts use only the last command.
+See [Horizon hosting](https://github.com/horizon-rust/horizon/blob/main/docs/hosting.md) for server settings.
+
+## Update Horizon
+
+The Git submodule at `horizon/` is the version pin. Normal builds use that exact
+revision and its Cargo.lock. A push to Horizon cannot change a Siderite build
+or replace an installed server.
+
+| Command | Effect |
+| --- | --- |
+| `cargo run --locked -- check-upstream` | Compare the pin with Horizon main. Test a new revision in a temporary checkout without staging it. |
+| `cargo run --locked -- update` | Test the latest Horizon main and stage the submodule change only if it passes. |
+| `cargo run --locked -- update <full-commit-sha>` | Test and stage a specific reviewed revision. |
+| `git diff --cached --submodule=short` | Review the old and new revisions before committing. |
+
+Run updates on a development machine. They compile and execute upstream code.
+Each candidate uses its own checkout and Cargo target. The checks cover the
+Minecraft version, locked builds, upstream server tests, both launch APIs,
+resource format, dedicated server initialization and a configuration round trip.
+A new Minecraft version requires explicit review in [the compatibility checks](src/compatibility.rs).
+The checks use temporary server directories and leave the EULA unaccepted.
+
+After a successful update, review the upstream comparison, commit the pin and
+build the new release. The [CI workflow](.github/workflows/server.yml) verifies
+the pin on pushes and pull requests. Its weekly upstream check runs once this
+workflow is on the default branch. It cannot change the pin or deploy.
+
+**Before deployment**, back up the stopped server and test a copy of the world
+with the new binaries and a matching client. The automated checks do not load a
+live world or test every gameplay path. Keep the prior build, its prepared
+resources and the pre-upgrade backup together. To roll back, stop the new
+server and use that prior set. Avoid opening an upgraded save with older binaries.
+
+To discard a staged update, run `git restore --staged -- horizon` followed by
+`git submodule update --init --checkout -- horizon`. For a committed update,
+revert the pin commit, then run the same submodule command.
+
+## Where the code lives
+
+| Responsibility | Source |
+| --- | --- |
+| Siderite build and packaging | [src/main.rs](src/main.rs) |
+| Candidate checkout and promotion | [src/upstream.rs](src/upstream.rs) |
+| Siderite compatibility requirements | [src/compatibility.rs](src/compatibility.rs) |
+| Server CLI, supervisor, backups and panel | [horizon-server](https://github.com/horizon-rust/horizon/tree/main/crates/horizon-server/src/) |
+| Configuration, executable discovery and launch | [horizon-server-launch](https://github.com/horizon-rust/horizon/tree/main/crates/horizon-server-launch/src/) |
+| Headless engine and dedicated entry point | [horizon-game](https://github.com/horizon-rust/horizon/tree/main/crates/horizon-game/) and [dedicated](https://github.com/horizon-rust/horizon/tree/main/crates/horizon-client/src/game/interface/dedicated/) |
+| Server properties, EULA, bans and whitelist | [horizon-server-files](https://github.com/horizon-rust/horizon/tree/main/crates/horizon-server-files/) |
+| Resource preparation | [horizon-prepare](https://github.com/horizon-rust/horizon/tree/main/crates/horizon-prepare/) |
+
+Keep Siderite code outside `horizon/`. Extend the Siderite layer through the
+supervisor's CLI and APIs or the upstream mod interfaces. Add a check for each
+new dependency on upstream behavior. The full upstream workspace is present
+because the server shares engine code with the client. Only the server programs
+are packaged. The engine is Horizon's `horizon-client` built by `horizon-game`
+with default features disabled and packaged as `horizon-engine`.
+
+## Credits
 
 Built on the work of the [Horizon Team and contributors](https://github.com/horizon-rust/horizon/graphs/contributors).
-See [NOTICE.md](NOTICE.md), the [LGPL-3.0-or-later license](LICENSE),
-[earlier MIT-licensed work](LICENSES/MIT.txt) and [third-party notices](THIRD_PARTY_NOTICES.md).
+See [NOTICE.md](NOTICE.md), the [LGPL-3.0-or-later license](https://github.com/horizon-rust/horizon/blob/main/LICENSE),
+[earlier MIT work](https://github.com/horizon-rust/horizon/blob/main/LICENSES/MIT.txt) and [third-party notices](https://github.com/horizon-rust/horizon/blob/main/THIRD_PARTY_NOTICES.md).
 
-Siderite is an independent fork. It is not affiliated with or supported by the Horizon Team.
+Siderite is independent of the Horizon Team. No Mojang files are distributed.
 NOT AN OFFICIAL MINECRAFT PRODUCT. NOT APPROVED BY OR ASSOCIATED WITH MOJANG OR MICROSOFT.
 Minecraft is a trademark of Mojang Synergies AB.

@@ -1,0 +1,13 @@
+[package]
+name = "siderite"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+publish = false
+license = "LGPL-3.0-or-later"
+description = "Build and verify Siderite's pinned Horizon dedicated server"
+
+[dependencies]
+anyhow = "1"
+serde_json = "1"
+tempfile = "3"
