@@ -12,6 +12,20 @@ permissions:
   contents: read
 
 jobs:
+  packaging:
+    runs-on: blacksmith-4vcpu-ubuntu-2404
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          submodules: true
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec
+        with:
+          toolchain: stable
+      - name: Check panel startup and plugin packaging
+        run: |
+          cargo run --locked -- workspace
+          python3 -m unittest discover -s tests -v
   build:
     runs-on: blacksmith-4vcpu-ubuntu-2204
     timeout-minutes: 120
@@ -31,7 +45,10 @@ jobs:
           cargo test --locked
       - name: Verify the pinned server
         if: github.event_name != 'schedule'
-        run: cargo run --locked -- build
+        run: |
+          cargo run --locked -- build
+          git -C horizon diff --exit-code HEAD
+          test -z "$(git -C horizon status --porcelain)"
       - name: Test upstream main without changing the pin
         if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
         run: cargo run --locked -- check-upstream

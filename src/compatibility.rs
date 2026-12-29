@@ -1,4 +1,4 @@
-//! Siderite's contract with the three unmodified Horizon programs.
+//! Exercise the assembled Siderite server without opening a world.
 use super::program;
 use anyhow::{Context, Result, ensure};
 use serde_json::Value;
@@ -144,7 +144,7 @@ pub fn smoke_test(bin: &Path) -> Result<()> {
     fs::create_dir(&dir)?;
     fs::write(
         dir.join("server.toml"),
-        "[server]\nport = 25575\nonline_mode = true\n",
+        "[server]\nport = 25575\nonline_mode = true\n[updates]\nauto_download = true\n",
     )?;
     let config = |args: &[&str]| -> Result<Value> {
         let mut cmd = Command::new(program(bin, "horizon-server"));
@@ -160,9 +160,51 @@ pub fn smoke_test(bin: &Path) -> Result<()> {
     ensure!(
         saved["world"]["difficulty"] == "hard"
             && saved["server"]["port"] == 25575
-            && saved["server"]["online_mode"] == true,
+            && saved["server"]["online_mode"] == true
+            && saved["engine"]["parallel_tick"] == true
+            && saved["updates"].get("auto_download").is_none(),
         "Supervisor did not preserve the server configuration"
     );
     println!("Passed both launch APIs, dedicated initialization and supervisor configuration");
+    Ok(())
+}
+
+pub fn check_plugins(bin: &Path, source: &Path) -> Result<()> {
+    let sandbox = Sandbox::new()?;
+    let plugin = || Command::new(program(bin, "siderite-plugin"));
+    let mut examples = plugin();
+    examples.arg("check").arg(source.join("examples/plugins"));
+    let report = String::from_utf8(sandbox.run(examples)?)?;
+    ensure!(
+        report.contains("welcome 1.0.0") && report.contains("3 enabled"),
+        "Missing example plugins: {report}"
+    );
+    let mut new = plugin();
+    new.args(["new", "probe"]);
+    sandbox.run(new)?;
+    let mut check = plugin();
+    check.arg("check");
+    ensure!(
+        String::from_utf8(sandbox.run(check)?)?.contains("probe 1.0.0"),
+        "Plugin scaffold failed validation"
+    );
+    // The host must actually load plugins, including before --initSettings
+    // opens a world. A standalone validator could pass with a missing bridge.
+    let init = || {
+        let mut cmd = Command::new(program(bin, "horizon-engine"));
+        cmd.arg("--game-dir")
+            .arg(sandbox.0.path())
+            .args(["--dedicated", "--initSettings"]);
+        cmd
+    };
+    sandbox.run(init())?;
+    fs::write(sandbox.0.path().join("plugins/probe.toml"), "api = [")?;
+    let err = sandbox
+        .run(init())
+        .expect_err("Engine accepted invalid plugin");
+    ensure!(
+        err.to_string().contains("plugin load refused"),
+        "Unexpected startup failure: {err}"
+    );
     Ok(())
 }

@@ -6,7 +6,7 @@ use std::process::Command;
 
 const REPO: &str = "https://github.com/horizon-rust/horizon.git";
 
-fn git(dir: &Path, args: &[&str]) -> Result<String> {
+pub(crate) fn git(dir: &Path, args: &[&str]) -> Result<String> {
     let result = Command::new("git").current_dir(dir).args(args).output()?;
     ensure!(
         result.status.success(),
@@ -109,6 +109,7 @@ fn trial(root: &Path, old: &str, new: &str, stage: bool) -> Result<()> {
     let path = checkout.to_str().context("Non-UTF-8 worktree path")?;
     git(&source, &["worktree", "add", "--detach", path, new])?;
     let result = super::verify(
+        root,
         &checkout,
         new,
         &temp.path().join("target"),
@@ -140,7 +141,7 @@ mod tests {
 
     #[test]
     fn rejected_update_preserves_checkout_pin_and_existing_build() -> Result<()> {
-        // A real local submodule and two commits. No network or player files.
+        // A real local submodule. No network or player files.
         let temp = tempfile::tempdir()?;
         let root = temp.path();
         let repo = root.join("repo");
@@ -159,6 +160,12 @@ mod tests {
         };
         let old = commit("stable")?;
         let new = commit("unsupported")?;
+        let conflict = commit("26.4.1")?;
+        fs::create_dir(root.join("siderite"))?;
+        fs::write(
+            root.join("siderite/integration.patch"),
+            "--- a/engine.rs\n+++ b/engine.rs\n@@ -1 +1 @@\n-previous\n+changed\n",
+        )?;
         git(
             root,
             &[
@@ -180,6 +187,9 @@ mod tests {
             err.root_cause().to_string().contains("unsupported"),
             "{err:#}"
         );
+        let err = trial(root, &old, &conflict, true).unwrap_err();
+        assert!(err.to_string().contains("pin is unchanged"), "{err:#}");
+        assert!(format!("{err:#}").contains("engine.rs"), "{err:#}");
         assert_eq!(pin(root)?, old);
         check_source(&source, &old)?;
         assert_eq!(git(&source, &["worktree", "list"])?.lines().count(), 1);

@@ -1,12 +1,20 @@
 # Siderite
 
-This branch builds the **Minecraft Java Edition 26.4.1 dedicated server** from
-[Horizon](https://github.com/horizon-rust/horizon). Siderite pins one upstream
-commit and verifies its three server programs together. Players connect with a
-matching vanilla client.
+Siderite is a **Minecraft Java Edition 26.4.1 dedicated server** in Rust. Players
+can join with a vanilla client. The server builds on a pinned revision of
+[Horizon](https://github.com/horizon-rust/horizon).
 
-This is the clean server base. The Siderite plugin SDK, gameplay changes and installers
-on [Siderite main](https://github.com/SideriteMC/Siderite/tree/main) are outside this build.
+- Check latency with `/ping` and toggle your own health display with `/tpsbar`.
+  Admins can use `/tps` or toggle bars for other players. Region-threaded servers
+  retain Horizon's per-region TPS report. `/mspt` remains available.
+- [Install TOML plugins or write Rust plugins](docs/plugins.md). Run
+  `siderite-plugin check plugins` before using `splugins reload` in the console.
+- Parallel ticking defaults to on. Terrain admission adapts to tick time,
+  large autosaves spread chunk work over several ticks and fast flight accounts
+  for slow server ticks. Elytra can glide in lava. Legacy potion IDs are repaired
+  when reading and saving inventories.
+- Horizon supplies the optional [item ledger](https://github.com/horizon-rust/horizon/blob/main/docs/antidupe.md),
+  backups, web panel and chat, player and world hooks.
 
 ## Build from source
 
@@ -23,7 +31,7 @@ cargo run --locked -- build
 Already cloned? Run `git submodule update --init --checkout -- horizon` after switching
 branches or pulling changes. For an unoptimized local build, run
 `cargo run --locked -- build --dev`. Both build modes run the server tests and
-exercise all three programs. Use the `-debug` folder in the commands below
+exercise all four programs. Use the `-debug` folder in the commands below
 when working with a development build.
 
 **Windows coverage.** Four loopback network tests fail in isolation on Windows
@@ -32,9 +40,28 @@ check stalled proxy sends. Windows runs the rest of the suite. The four exact
 names are listed in [src/main.rs](src/main.rs). Treat these behaviors as
 unverified on Windows and require the unfiltered Linux CI run before deploying an update.
 
-The command prints the verified directory under `dist/<Horizon commit>-release`
-(or `-debug`). It refuses to overwrite an existing build. Keep its three programs
+The command prints the verified directory under `dist/siderite-<Siderite SHA>-<Horizon SHA>-release`
+(or `-debug`). Each SHA uses 12 characters. It refuses to overwrite an existing build. Keep its four programs
 together. Use a separate directory for the world, configuration and prepared files.
+
+## Installers
+
+For a verified build in a new directory, run `cargo run --locked -- install <new-directory>`.
+On Windows, `.\install.ps1 -Prefix "$HOME\SideriteServer"` installs into `bin` under that
+folder. On Linux, use `PREFIX="$HOME/SideriteServer" bash install.sh`. Pick a new
+prefix for each upgrade, then switch the stopped server to the new binaries.
+
+On Ubuntu, Debian or Fedora, running `bash install.sh` without `PREFIX` also installs
+dependencies, prepares resources from Mojang and starts a server in
+`~/SideriteServer-26.4.1`. Run as a non-root user with sudo access. Review the
+[Minecraft EULA](https://aka.ms/MinecraftEULA) first. Set `HORIZON_EULA=true`
+only if you agree. This quick start uses online authentication and no whitelist.
+
+For Pterodactyl, import the [server egg](packaging/server/siderite-egg.json).
+It fetches this branch and the exact Horizon pin, verifies the server, and prepares
+resources before replacing the managed binaries. Accept the EULA in Startup
+if you agree. The panel owns the port. Reinstalling keeps the previous binaries
+in a hidden backup directory and leaves the world, configuration and plugins in place.
 
 ## Start a server
 
@@ -46,7 +73,7 @@ From the Siderite checkout, with the path to your own JAR substituted, run the
 following on Linux or macOS.
 
 ```sh
-bin="$PWD/dist/$(git -C horizon rev-parse HEAD)-release"
+bin="$PWD/dist/siderite-$(git rev-parse --short=12 HEAD)-$(git -C horizon rev-parse --short=12 HEAD)-release"
 server="$HOME/SideriteServer"
 mkdir -p "$server"
 "$bin/horizon-prepare" --prepare --server-jar /path/to/server.jar --output "$server/resources"
@@ -57,7 +84,7 @@ mkdir -p "$server"
 In Windows PowerShell, use these commands.
 
 ```powershell
-$bin = Join-Path $PWD "dist/$(git -C horizon rev-parse HEAD)-release"
+$bin = Join-Path $PWD "dist/siderite-$(git rev-parse --short=12 HEAD)-$(git -C horizon rev-parse --short=12 HEAD)-release"
 $server = Join-Path $HOME 'SideriteServer'
 New-Item -ItemType Directory -Force -Path $server | Out-Null
 & "$bin/horizon-prepare.exe" --prepare --server-jar "$HOME/Downloads/server.jar" --output "$server/resources"
@@ -73,9 +100,11 @@ See [Horizon hosting](https://github.com/horizon-rust/horizon/blob/main/docs/hos
 
 ## Update Horizon
 
-The Git submodule at `horizon/` is the version pin. Normal builds use that exact
-revision and its Cargo.lock. A push to Horizon cannot change a Siderite build
-or replace an installed server.
+The Git submodule at `horizon/` is the version pin. The build tool applies the
+Siderite changes, including locked SDK dependencies, to a disposable worktree.
+Both local builds and update trials use this process. A push to Horizon cannot
+replace a running server. Legacy `updates.auto_download` settings are ignored.
+The stock supervisor's update, rollback and panel installation paths are disabled.
 
 | Command | Effect |
 | --- | --- |
@@ -86,7 +115,8 @@ or replace an installed server.
 
 Run updates on a development machine. They compile and execute upstream code.
 Each candidate uses its own checkout and Cargo target. The checks cover the
-Minecraft version, locked builds, upstream server tests, both launch APIs,
+Minecraft version, patch application, file collisions, locked builds, server tests,
+command permissions, plugin validation, terrain pacing, potion recovery, both launch APIs,
 resource format, dedicated server initialization and a configuration round trip.
 A new Minecraft version requires explicit review in [the compatibility checks](src/compatibility.rs).
 The checks use temporary server directories and leave the EULA unaccepted.
@@ -119,9 +149,11 @@ revert the pin commit, then run the same submodule command.
 | Server properties, EULA, bans and whitelist | [horizon-server-files](https://github.com/horizon-rust/horizon/tree/main/crates/horizon-server-files/) |
 | Resource preparation | [horizon-prepare](https://github.com/horizon-rust/horizon/tree/main/crates/horizon-prepare/) |
 
-Keep Siderite code outside `horizon/`. Extend the Siderite layer through the
-supervisor's CLI and APIs or the upstream mod interfaces. Add a check for each
-new dependency on upstream behavior. The full upstream workspace is present
+Keep Siderite code outside `horizon/`. The [SDK](crates/siderite-plugin-sdk) uses
+Horizon hooks. [Additional Rust modules](siderite/modules) mirror their build
+paths. The [integration patch](siderite/integration.patch) connects them to
+private engine code in the build copy. See [maintaining the layer](siderite/README.md).
+The full upstream workspace is present
 because the server shares engine code with the client. Only the server programs
 are packaged. The engine is Horizon's `horizon-client` built by `horizon-game`
 with default features disabled and packaged as `horizon-engine`.

@@ -1,5 +1,6 @@
-//! Siderite's build and update commands. The server itself runs upstream's binaries directly.
+//! Siderite's build and update commands.
 mod compatibility;
+mod overlay;
 mod upstream;
 
 use anyhow::{Context, Result, bail, ensure};
@@ -8,7 +9,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-const USAGE: &str = "cargo run --locked -- build [--dev] | check-upstream | update [COMMIT]";
+const USAGE: &str = "cargo run --locked -- build [--dev] | install NEW_DIRECTORY | workspace | check-upstream | update [COMMIT]";
 
 fn main() -> Result<()> {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
@@ -16,8 +17,10 @@ fn main() -> Result<()> {
     let mode = args.next();
     let rest = args.collect::<Vec<_>>();
     match (mode.as_deref(), rest.as_slice()) {
-        (Some("build"), []) => build(root, true),
-        (Some("build"), [flag]) if flag == "--dev" => build(root, false),
+        (Some("build"), []) => build(root, true, None),
+        (Some("install"), [dir]) => build(root, true, Some(env::current_dir()?.join(dir))),
+        (Some("workspace"), []) => overlay::workspace(root),
+        (Some("build"), [flag]) if flag == "--dev" => build(root, false, None),
         (Some("check-upstream"), []) => upstream::update(root, None, false),
         (Some("update"), []) => upstream::update(root, None, true),
         (Some("update"), [sha]) => upstream::update(root, Some(sha), true),
@@ -29,26 +32,38 @@ fn main() -> Result<()> {
     }
 }
 
-fn build(root: &Path, release: bool) -> Result<()> {
+fn build(root: &Path, release: bool, destination: Option<PathBuf>) -> Result<()> {
     let sha = upstream::pin(root)?;
     let source = root.join("horizon");
-    let dist = root.join("dist");
-    fs::create_dir_all(&dist)?;
     let profile = if release { "release" } else { "debug" };
-    let out = dist.join(format!("{sha}-{profile}"));
+    let revision = upstream::git(root, &["rev-parse", "HEAD"])?;
+    let out = destination.unwrap_or_else(|| {
+        root.join("dist").join(format!(
+            "siderite-{}-{}-{profile}",
+            &revision[..12],
+            &sha[..12]
+        ))
+    });
+    let dist = out.parent().context("Missing installation parent")?;
+    fs::create_dir_all(dist)?;
     ensure!(
         !out.try_exists()?,
         "{} already exists. Move it before rebuilding.",
         out.display()
     );
     // A failed build never exposes a partially replaced set of server programs.
-    let stage = tempfile::tempdir_in(&dist)?;
+    let stage = tempfile::tempdir_in(dist)?;
     verify(
+        root,
         &source,
         &sha,
         &root.join("target/horizon"),
         stage.path(),
         release,
+    )?;
+    fs::write(
+        stage.path().join("SIDERITE_REVISION"),
+        format!("{revision}\n"),
     )?;
     ensure!(
         upstream::pin(root)? == sha,
@@ -63,10 +78,33 @@ fn program(dir: &Path, name: &str) -> PathBuf {
     dir.join(format!("{name}{}", env::consts::EXE_SUFFIX))
 }
 
-fn verify(source: &Path, sha: &str, target: &Path, stage: &Path, release: bool) -> Result<()> {
+fn verify(
+    root: &Path,
+    source: &Path,
+    sha: &str,
+    target: &Path,
+    stage: &Path,
+    release: bool,
+) -> Result<()> {
     upstream::check_source(source, sha)?;
     compatibility::check_game_version(source)?;
     println!("Checking Horizon {sha}");
+    let temp = tempfile::tempdir()?;
+    let workspace = temp.path().join("engine");
+    overlay::assemble(root, source, sha, &workspace)?;
+    let result = verify_server(&workspace, sha, target, stage, release);
+    overlay::remove(source, &workspace)?;
+    result?;
+    upstream::check_source(source, sha)
+}
+
+fn verify_server(
+    source: &Path,
+    sha: &str,
+    target: &Path,
+    stage: &Path,
+    release: bool,
+) -> Result<()> {
     let sandbox = compatibility::Sandbox::new()?;
     let cargo = |task: &str, packages: &[&str]| -> Result<()> {
         let mut cmd = Command::new("cargo");
@@ -88,13 +126,54 @@ fn verify(source: &Path, sha: &str, target: &Path, stage: &Path, release: bool) 
         Ok(())
     };
     // Keep the two feature sets separate, as in Horizon's docs/hosting.md.
-    cargo("build", &["-p", "horizon-server", "-p", "horizon-prepare"])?;
+    cargo(
+        "test",
+        &[
+            "-p",
+            "siderite-plugin-sdk",
+            "-p",
+            "horizon-command",
+            "--quiet",
+        ],
+    )?;
+    cargo(
+        "test",
+        &["-p", "horizon-items", "--lib", "a_potion_named_item_id"],
+    )?;
+    cargo(
+        "test",
+        &[
+            "-p",
+            "horizon-client-render",
+            "-p",
+            "horizon-client-lib",
+            "--no-default-features",
+            "--lib",
+            "--",
+            "streaming::admission::",
+            "clock::siderite::",
+            "tps_commands_are_always_in_the_network_tree",
+        ],
+    )?;
+    cargo(
+        "build",
+        &[
+            "-p",
+            "horizon-server",
+            "-p",
+            "horizon-prepare",
+            "-p",
+            "siderite-plugin-sdk",
+        ],
+    )?;
     cargo(
         "build",
         &[
             "-p",
             "horizon-game",
             "--no-default-features",
+            "--features",
+            "upstream-parallel-mobs",
             "--bin",
             "horizon-client",
         ],
@@ -104,6 +183,7 @@ fn verify(source: &Path, sha: &str, target: &Path, stage: &Path, release: bool) 
         ("horizon-server", "horizon-server"),
         ("horizon-client", "horizon-engine"),
         ("horizon-prepare", "horizon-prepare"),
+        ("siderite-plugin", "siderite-plugin"),
     ] {
         fs::copy(program(&bin, from), program(stage, to))
             .with_context(|| format!("staging {from}"))?;
@@ -112,6 +192,7 @@ fn verify(source: &Path, sha: &str, target: &Path, stage: &Path, release: bool) 
     fs::write(stage.join("NOTICE.md"), include_str!("../NOTICE.md"))?;
     fs::write(stage.join("HORIZON_REVISION"), format!("{sha}\n"))?;
     compatibility::smoke_test(stage)?;
+    compatibility::check_plugins(stage, source)?;
     let mut tests = vec![
         "--lib",
         "-p",
@@ -137,5 +218,5 @@ fn verify(source: &Path, sha: &str, target: &Path, stage: &Path, release: bool) 
         );
     }
     cargo("test", &tests)?;
-    upstream::check_source(source, sha)
+    Ok(())
 }
