@@ -83,7 +83,7 @@ jobs:
       pull-requests: write
       issues: write
     env:
-      AGENT_MODEL: opencode-go/muse-ember-1.1-free
+      AGENT_MODEL: opencode/muse-ember-1.1-free
       AGENT_PR_NUMBER: ${{ needs.preflight.outputs.pr_number }}
       AGENT_REVIEW_MANUAL: ${{ needs.preflight.outputs.manual }}
       GH_TOKEN: ${{ secrets.AGENT_GITHUB_TOKEN }}
@@ -104,8 +104,14 @@ jobs:
           export PATH="$HOME/.opencode/bin:$PATH"
           opencode --version
 
-      - name: Check the model is available on this OpenCode Go key
-        run: opencode models | grep -Fx "$AGENT_MODEL"
+      - name: Check the model is available on this OpenCode key
+        run: |
+          opencode models > "$RUNNER_TEMP/models.txt"
+          if ! grep -Fx "$AGENT_MODEL" "$RUNNER_TEMP/models.txt"; then
+            echo "::error::$AGENT_MODEL is not offered to this key; pick one of the models listed in this step (docs/agent-workflow.md)."
+            cat "$RUNNER_TEMP/models.txt"
+            exit 1
+          fi
 
       - name: Fallback prompt copy from the pull request head (bootstrap only)
         continue-on-error: true

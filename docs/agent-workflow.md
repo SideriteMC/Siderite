@@ -1,7 +1,7 @@
-# Automated issue fixing and reviewing (OpenCode Go agents)
+# Automated issue fixing and reviewing (OpenCode agents)
 
 Two GitHub Actions workflows, both running **Muse Ember 1.1 Free**
-(`opencode-go/muse-ember-1.1-free`) through OpenCode Go in a runner:
+(`opencode/muse-ember-1.1-free`) through OpenCode in a runner:
 
 ```text
 new issue ──► agent-fix ──► claim (assign + label + branch agent/fix-<n>)
@@ -23,7 +23,7 @@ the pull request head when the base branch does not have them yet (bootstrap onl
 base copy is always preferred when present, and the fallback fails closed to run=false).
 Then add two repository secrets (Settings -> Secrets and variables -> Actions):
 
-1. `OPENCODE_API_KEY` — an OpenCode Go API key (OpenCode Console -> Go -> API keys).
+1. `OPENCODE_API_KEY` — an OpenCode Console API key.
    Both workflows fail fast with a model-availability check if the key or the model is wrong.
 2. `AGENT_GITHUB_TOKEN` — a fine-grained PAT owned by the repo owner, scoped to this
    repository only, with exactly: Contents read+write, Pull requests read+write,
@@ -105,7 +105,7 @@ push re-triggers review automatically.
 ## Limits and risks (read before leaving this enabled)
 
 - **Everyone's issues and pull requests are in scope** by design (minus the exclusions
-  above). Vague or expensive reports consume OpenCode Go quota; there is no per-day cap
+  above). Vague or expensive reports consume OpenCode quota; there is no per-day cap
   beyond the `AGENT_AUTOMATION_ENABLED` kill switch and the label/assignee opt-outs.
 - **Merge-on-green trusts CI.** `main` currently requires only the `build` check and
   resolved conversations, with zero required approvals. The reviewer's own judgement is a
@@ -119,7 +119,9 @@ push re-triggers review automatically.
   The fixer must say so in the pull request; expect `needs-proof` on player-visible
   changes until a human provides proof.
 - **Timings:** the `build` check takes ~25 minutes, so a reviewer run typically waits
-  that long. Job timeouts are 240 min (fixer) / 180 min (reviewer). When OpenCode Go
+  that long. Job timeouts are 240 min (fixer) / 180 min (reviewer). When OpenCode
   rate-limits the free model, the run fails visibly and the claim is released (fixer)
   or a comment is posted (reviewer); retry with workflow_dispatch.
-- Cost is OpenCode Go usage plus Actions minutes; there is no other spend.
+- Cost is Actions minutes. The model is free "for a limited time"; when that ends, the
+  availability check fails and lists what the key can use. Set `AGENT_MODEL` in both
+  workflows then (`opencode-go/muse-ember-1.1` is the paid Go version).
