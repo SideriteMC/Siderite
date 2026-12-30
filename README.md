@@ -55,6 +55,8 @@ the final command.
 Install Git, [stable Rust](https://rustup.rs/) 1.95 or newer and a native linker.
 On Windows use the Visual Studio C++ Build Tools and Windows SDK. On Linux and
 macOS install the platform's C/C++ development tools.
+Linux ARM64 source builds also need LLVM's `lld` package. Leave `RUSTFLAGS`
+unset or include `-Clink-arg=-fuse-ld=lld` in your override.
 
 ```sh
 git clone --branch main --recurse-submodules https://github.com/SideriteMC/Siderite.git

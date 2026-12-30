@@ -14,15 +14,17 @@ fi
 
 install_deps() {
     local admin=()
+    local linker=()
+    if [[ $(uname -m) == aarch64 ]]; then linker=(lld); fi
     if (( EUID != 0 )); then admin=(sudo); fi
     if command -v apt-get >/dev/null; then
         "${admin[@]}" apt-get update
         "${admin[@]}" env DEBIAN_FRONTEND=noninteractive apt-get install -y \
             ca-certificates curl python3 build-essential tar gzip fontconfig libstdc++6 \
-            util-linux pkg-config cmake git libssl-dev libxkbcommon0
+            util-linux pkg-config cmake git libssl-dev libxkbcommon0 "${linker[@]}"
     elif command -v dnf >/dev/null; then
         "${admin[@]}" dnf install -y ca-certificates python3 gcc gcc-c++ tar gzip \
-            fontconfig util-linux pkgconf-pkg-config cmake git openssl-devel libxkbcommon
+            fontconfig util-linux pkgconf-pkg-config cmake git openssl-devel libxkbcommon "${linker[@]}"
     else
         echo "Use a recent Debian, Ubuntu or Fedora host." >&2
         exit 1
@@ -104,7 +106,8 @@ prepare_payload() {
     fi
     echo "Building Siderite. The first build can take a while."
     export CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS:-2}
-    export RUSTFLAGS="${RUSTFLAGS:--C debuginfo=0}"
+    # Keep the ARM64 target's LLD flags from the assembled Cargo configuration.
+    if [[ $java_arch != aarch64 ]]; then export RUSTFLAGS="${RUSTFLAGS:--C debuginfo=0}"; fi
     PREFIX="$dir" bash "$src/install.sh"
     "$dir/bin/horizon-prepare" --prepare --root "$src/horizon" --minecraft-dir "$PWD/minecraft" \
         --server-jar "$PWD/server.jar" --output "$PWD/prepared"

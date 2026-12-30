@@ -8,7 +8,7 @@ We have no measured player limit for the Linux release binaries.
 ### Saving a large edit
 
 On 29 December 2026 a Windows development build of [Siderite f1ffd5b5a4](https://github.com/SideriteMC/Siderite/commit/f1ffd5b5a41cdbf4afb22acd8c472ad530df013a)
-used the same Horizon pin and server sources as 0.2.0. In one local run,
+used the same Horizon pin and gameplay sources as 0.2.0. In one local run,
 the profiler recorded **159.05 ms** of autosave work across three passes.
 The longest pass took **151.62 ms**. At 20 ticks per second a tick has
 50 ms, so an edit of this size can cause a visible pause.
