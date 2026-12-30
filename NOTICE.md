@@ -1,20 +1,15 @@
-# Notice and attribution
+# Siderite
 
-This repository is a **fork of Horizon** (<https://github.com/horizon-rust/horizon>), a Minecraft:
-Java Edition 26.3 reimplementation in Rust by the **Horizon Team** and its contributors.
+Siderite builds the dedicated server from [Horizon](https://github.com/horizon-rust/horizon),
+by the Horizon Team and contributors. Each build records its upstream base in
+`HORIZON_REVISION` and the Siderite checkout in `SIDERITE_REVISION`.
+The base source is at `https://github.com/horizon-rust/horizon/tree/<HORIZON_REVISION>`.
+The Siderite changes, plugin SDK, integration patch and build instructions are
+at `https://github.com/SideriteMC/Siderite/tree/<SIDERITE_REVISION>`.
 
-- All original code is by the Horizon Team and contributors, licensed under
-  **LGPL-3.0-or-later** (see `LICENSE`). Third-party components and their licenses are listed in
-  `THIRD_PARTY_NOTICES.md` and `LICENSES/`.
-- This fork is maintained by **CocofireHD** and published as **Siderite**. Its changes: the build is
-  trimmed to the dedicated server, the desktop launcher and client packaging are left out, and
-  server packaging and documentation are added (`README.md`, `install.sh`, `install.ps1`,
-  `BENCHMARKS.md`, CI). The binaries keep their engine names, `horizon-server` and
-  `horizon-engine`.
-- This is an **unofficial** build. It is not affiliated with, endorsed by, or supported by the
-  Horizon Team, Mojang Studios, or Microsoft.
-- **No files of Mojang's are distributed here.** The server requires your own licensed copy of
-  Minecraft: Java Edition 26.3. Minecraft is a trademark of Mojang Studios.
+See the accompanying `LICENSE`, `LICENSES/` and `THIRD_PARTY_NOTICES.md` for the
+LGPL-3.0-or-later terms, earlier MIT work and third-party credits.
 
-If you distribute binaries built from this repository, keep this notice, the `LICENSE` and the
-`THIRD_PARTY_NOTICES.md` with them, and publish the corresponding source as LGPL-3.0 requires.
+Siderite is independent of the Horizon Team. No Mojang game files are included.
+Minecraft is a trademark of Mojang Synergies AB.
+NOT AN OFFICIAL MINECRAFT PRODUCT. NOT APPROVED BY OR ASSOCIATED WITH MOJANG OR MICROSOFT.

@@ -5,32 +5,26 @@ if [ -n "${PREFIX:-}" ] && [ -f "$(dirname "$0")/Cargo.toml" ] && [ "$0" != bash
     set -eu
     prefix=$PREFIX
     here=$(cd "$(dirname "$0")" && pwd)
-    mkdir -p "$prefix/bin"
+    mkdir -p "$prefix"
     prefix=$(cd "$prefix" && pwd)
     cd "$here"
-    target=${CARGO_TARGET_DIR:-target}
-    cargo build --locked --profile fast --target-dir "$target" --no-default-features \
-        -p siderite-plugin-sdk --bin siderite-plugin -p horizon-server --bin horizon-server \
-        -p horizon-prepare --bin horizon-prepare -p horizon-game --bin horizon-client \
-        --features horizon-game/upstream-parallel-mobs
-    for bin in horizon-server horizon-prepare siderite-plugin; do
-        install -m 755 "$target/fast/$bin" "$prefix/bin/$bin"
-    done
-    install -m 755 "$target/fast/horizon-client" "$prefix/bin/horizon-engine"
+    cargo run --locked -- install "$prefix/bin"
     exit 0
 fi
 
 install_deps() {
     local admin=()
+    local linker=()
+    if [[ $(uname -m) == aarch64 ]]; then linker=(lld); fi
     if (( EUID != 0 )); then admin=(sudo); fi
     if command -v apt-get >/dev/null; then
         "${admin[@]}" apt-get update
         "${admin[@]}" env DEBIAN_FRONTEND=noninteractive apt-get install -y \
             ca-certificates curl python3 build-essential tar gzip fontconfig libstdc++6 \
-            util-linux pkg-config cmake git libssl-dev libxkbcommon0
+            util-linux pkg-config cmake git libssl-dev libxkbcommon0 "${linker[@]}"
     elif command -v dnf >/dev/null; then
         "${admin[@]}" dnf install -y ca-certificates python3 gcc gcc-c++ tar gzip \
-            fontconfig util-linux pkgconf-pkg-config cmake git openssl-devel libxkbcommon
+            fontconfig util-linux pkgconf-pkg-config cmake git openssl-devel libxkbcommon "${linker[@]}"
     else
         echo "Use a recent Debian, Ubuntu or Fedora host." >&2
         exit 1
@@ -101,7 +95,7 @@ PY
 
 prepare_payload() {
     local dir=$1 src=$2 java_arch=$3
-    python3 -c 'import json,sys; sys.exit(json.load(open(sys.argv[1]))["minecraft"]["version"] != "26.4.1")' "$src/research-lock.json"
+    python3 -c 'import json,sys; sys.exit(json.load(open(sys.argv[1]))["minecraft"]["version"] != "26.4.1")' "$src/horizon/research-lock.json"
     prepare_java "$java_arch"
     prepare_assets
     export RUSTUP_HOME="$PWD/rustup" CARGO_HOME="$PWD/cargo"
@@ -112,10 +106,10 @@ prepare_payload() {
     fi
     echo "Building Siderite. The first build can take a while."
     export CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS:-2}
-    export CARGO_PROFILE_FAST_INCREMENTAL=false
-    export RUSTFLAGS="${RUSTFLAGS:--C debuginfo=0}"
+    # Keep the ARM64 target's LLD flags from the assembled Cargo configuration.
+    if [[ $java_arch != aarch64 ]]; then export RUSTFLAGS="${RUSTFLAGS:--C debuginfo=0}"; fi
     PREFIX="$dir" bash "$src/install.sh"
-    "$dir/bin/horizon-prepare" --prepare --root "$src" --minecraft-dir "$PWD/minecraft" \
+    "$dir/bin/horizon-prepare" --prepare --root "$src/horizon" --minecraft-dir "$PWD/minecraft" \
         --server-jar "$PWD/server.jar" --output "$PWD/prepared"
     test -s prepared/registries.json
     python3 -c 'import json,sys; sys.exit(json.load(open("prepared/horizon-resources.json"))["minecraft"] != "26.4.1")'
@@ -155,10 +149,19 @@ panel_install() (
         mv -T prepared "$stage/resources"
         mv -T "$stage/resources" "$dir/resources"
     fi
-    mkdir -p "$dir/bin"
-    for bin in horizon-server horizon-engine horizon-prepare siderite-plugin; do
-        mv -fT "$stage/bin/$bin" "$dir/bin/$bin"
-    done
+    # Keep the old binaries available if the final directory switch fails.
+    if [[ -d "$dir/bin" ]]; then
+        local backup
+        backup=$(mktemp -d "$dir/.siderite-previous.XXXXXX")
+        mv -T "$dir/bin" "$backup/bin"
+        if ! mv -T "$stage/bin" "$dir/bin"; then
+            mv -T "$backup/bin" "$dir/bin"
+            exit 1
+        fi
+        echo "Previous binaries retained in $backup/bin."
+    else
+        mv -T "$stage/bin" "$dir/bin"
+    fi
     echo "Siderite 26.4.1 installed in $dir. Ready for panel startup."
 )
 
@@ -166,7 +169,7 @@ run_server() {
     set -euo pipefail
     umask 077
     local dir="$HOME/SideriteServer-26.4.1" java_arch src
-    # The standalone installer builds the current 26.4.1 main source. A local checkout builds its own source.
+    # Fetch the Siderite layer with its pinned Horizon revision.
     local source_ref="${SIDERITE_SOURCE_REF:-main}"
     case "$(uname -sm)" in
         "Linux x86_64") java_arch=x64 ;;
@@ -194,15 +197,19 @@ run_server() {
             git -C "$src" init -q
             git -C "$src" fetch --no-tags --depth=1 https://github.com/SideriteMC/Siderite.git "$source_ref"
             git -C "$src" checkout --detach FETCH_HEAD
+            git -C "$src" submodule update --init --checkout --depth 1 -- horizon
         fi
-        prepare_payload "$dir" "$src" "$java_arch"
+        local stage
+        stage=$(mktemp -d "$dir/.setup/payload.XXXXXX")
+        prepare_payload "$stage" "$src" "$java_arch"
+        mv -T "$stage/bin" "$dir/bin"
         mv -T prepared "$dir/resources"
         cd "$dir"
         touch .siderite-26.4.1
         exec 9>&-
     fi
     if [[ ! -f server.toml ]]; then
-        ./bin/horizon-server init --eula --yes --no-whitelist
+        ./bin/horizon-server init --yes --no-whitelist
     fi
     echo "Starting Siderite in $dir (TCP 25565)."
     if [[ -t 0 ]]; then

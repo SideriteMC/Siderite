@@ -10,10 +10,22 @@ import sys
 import tempfile
 import tomllib
 
-import lab
-
-ROOT = lab.ROOT
+CHECKOUT = Path(__file__).resolve().parents[1]
+LAYERED = (CHECKOUT / "src/overlay.rs").is_file()
+ROOT = CHECKOUT / "target/siderite" if LAYERED else CHECKOUT
+BASE = CHECKOUT / "horizon" if LAYERED else CHECKOUT
 SDK = ROOT / "crates/siderite-plugin-sdk"
+
+
+def revision(folder, ref="HEAD"):
+    return subprocess.check_output(["git", "rev-parse", "--verify", ref], cwd=folder, text=True).strip()
+
+
+def require_workspace():
+    if not (SDK / "Cargo.toml").is_file():
+        raise ValueError("Create the plugin workspace first with cargo run --locked -- workspace")
+    if LAYERED and not (revision(ROOT) == revision(BASE) == revision(CHECKOUT, ":horizon")):
+        raise ValueError("The plugin workspace is stale. Refresh it as described in siderite/README.md")
 
 
 def quote(value):
@@ -28,6 +40,7 @@ def valid_id(name):
 
 
 def new(folder):
+    require_workspace()
     name = valid_id(folder.name)
     try:
         sdk = os.path.relpath(SDK, folder)
@@ -64,6 +77,7 @@ def manifest(folder):
 
 
 def project(build, plugins):
+    require_workspace()
     # Keep the engine's patches and build profiles. A fresh workspace lets authors
     # supply unrelated crates without editing Siderite or running plugin discovery at build time.
     workspace = (ROOT / "Cargo.toml").read_text(encoding="utf-8")
@@ -105,7 +119,9 @@ fn main() {{
     horizon_game::run_main(|| {{
         std::hint::black_box(&MARK);
         horizon_game::give_menu_look();
+        horizon_game::prepare_main_stack();
         horizon_mod_host::exit_if_compile_child();
+        horizon_mod_host::register_platform();
         let startup = horizon_client::entry::prepare();
         if startup.launch().installation_side() != Side::Server {{
             eprintln!("This plugin engine requires --dedicated");
@@ -123,7 +139,7 @@ def build_engine(build, target, profile):
         ["cargo", "build", "--manifest-path", str(manifest_path),
          "--target-dir", str(target), "--profile", profile,
          "--bin", "siderite-custom-engine", "--message-format=json-render-diagnostics"],
-        cwd=ROOT, check=True, stdout=subprocess.PIPE, encoding="utf-8")
+        cwd=ROOT if ROOT.is_dir() else CHECKOUT, check=True, stdout=subprocess.PIPE, encoding="utf-8")
     # Cargo knows the actual path, including any configured target triple.
     # A previous build at target/<profile> may contain a different plugin set.
     executables = set()
@@ -155,8 +171,9 @@ def bundle(folders, output, profile):
         if name in plugins:
             raise ValueError(f"duplicate plugin {name}")
         plugins[name] = (folder.resolve(), version)
-    revision = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
-    pin = (ROOT / "crates/horizon-mod-package/src/mixins_tool.rs").read_text(encoding="utf-8")
+    base_revision = revision(BASE)
+    game_version = json.loads((BASE / "research-lock.json").read_text(encoding="utf-8"))["minecraft"]["version"]
+    pin = (BASE / "crates/horizon-mod-package/src/mixins_tool.rs").read_text(encoding="utf-8")
     mixins = re.search(r'pub const REV: &str = "([0-9a-f]{40})"', pin)[1]
     target = Path(os.environ.get("CARGO_TARGET_DIR", ROOT / "target")).resolve()
     target.mkdir(exist_ok=True, parents=True)
@@ -180,8 +197,8 @@ api = "0.2"
 side = "server"
 capabilities = ["registries"]
 [native]
-game = "{lab.VERSION}"
-horizon = "{revision}"
+game = "{game_version}"
+horizon = "{base_revision}"
 mixins = "{mixins}"
 """, encoding="utf-8")
             shutil.copy2(binary, output / ("horizon-engine" + binary.suffix))

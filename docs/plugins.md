@@ -6,7 +6,7 @@ Players can use the vanilla 26.4.1 client with the examples below. Java plugin J
 
 ## First plugin on Windows 11
 
-Build or update Siderite using the [Windows installer](../README.md#windows-11).
+Build or update Siderite using the [Windows installer](../README.md#installers).
 The examples assume the server folder contains `server.toml`, `resources` and `bin`.
 
 1. In PowerShell, open the **server folder** and create the starter.
@@ -192,12 +192,14 @@ for all dimensions. Zero cancels the gain. Negative adjustments are untouched.
 
 ## Rust plugins
 
-Use the source checkout, Python 3.11+ and the [server build prerequisites](../README.md#manual-installation).
+Use the source checkout, Python 3.11+ and the [server build prerequisites](../README.md#build-from-source).
 The local SDK re-exports the engine API as `siderite_plugin_sdk::api`. The builder links all selected
 crates into one custom engine. **Only build code you trust.** No marketplace, launcher or separate
-published SDK is required.
+published SDK is required. Create the development workspace once for each revision.
+[Refresh it after an update](../siderite/README.md) before rebuilding your plugins.
 
 ```powershell
+cargo run --locked -- workspace
 python tools/siderite_plugin.py new .local/my_mods/counter
 python tools/siderite_plugin.py new .local/my_mods/votes
 python tools/siderite_plugin.py bundle .local/my_mods/counter .local/my_mods/votes --out .local/custom-bin --profile fast
@@ -237,29 +239,30 @@ fn player_logged_in(&self, host: &mut dyn ServerHost, event: &mut mod_api::Playe
 }
 ```
 
-Use the [hook catalog](../crates/horizon-mod-vocab/src/hooks/) and [host services](../crates/horizon-mod-vocab/src/host/)
+Use the [hook catalog](https://github.com/horizon-rust/horizon/blob/d46e9fd29e1ee8e2739beabab7a3b86544baaaa2/crates/horizon-mod-vocab/src/hooks/) and [host services](https://github.com/horizon-rust/horizon/blob/d46e9fd29e1ee8e2739beabab7a3b86544baaaa2/crates/horizon-mod-vocab/src/host/)
 to find the correct phase and return type. Keep game-thread callbacks short. Do not retain borrowed
 events or hold locks across calls into the engine. Resolve player handles again after disconnects.
 
 | Goal | Start here |
 | --- | --- |
-| Commands with typed arguments and permissions | [register_commands](../crates/horizon-mod-vocab/src/hooks/register_commands.rs) and [run_mod_command](../crates/horizon-mod-vocab/src/hooks/run_mod_command.rs) |
-| Custom chat or moderation | [server_chat](../crates/horizon-mod-vocab/src/hooks/server_chat.rs) and [player_command](../crates/horizon-mod-vocab/src/hooks/player_command.rs) |
-| Mining, placement and drops | [break_block](../crates/horizon-mod-vocab/src/hooks/break_block.rs) and [entity_place](../crates/horizon-mod-vocab/src/hooks/entity_place.rs) |
-| Inventory, XP and player state | [player methods](../crates/horizon-mod-vocab/src/host/players.rs) |
-| Combat and mobs | [living_death](../crates/horizon-mod-vocab/src/hooks/living_death.rs) and [mob_spawned](../crates/horizon-mod-vocab/src/hooks/mob_spawned.rs) |
-| Timed work and world access | [server_tick](../crates/horizon-mod-vocab/src/hooks/server_tick.rs) and [level methods](../crates/horizon-mod-vocab/src/host/levels.rs) |
-| Persistent configuration and data | [config_files and data_files](../crates/horizon-mod-vocab/src/host/config.rs) |
+| Commands with typed arguments and permissions | [register_commands](https://github.com/horizon-rust/horizon/blob/d46e9fd29e1ee8e2739beabab7a3b86544baaaa2/crates/horizon-mod-vocab/src/hooks/register_commands.rs) and [run_mod_command](https://github.com/horizon-rust/horizon/blob/d46e9fd29e1ee8e2739beabab7a3b86544baaaa2/crates/horizon-mod-vocab/src/hooks/run_mod_command.rs) |
+| Custom chat or moderation | [server_chat](https://github.com/horizon-rust/horizon/blob/d46e9fd29e1ee8e2739beabab7a3b86544baaaa2/crates/horizon-mod-vocab/src/hooks/server_chat.rs) and [player_command](https://github.com/horizon-rust/horizon/blob/d46e9fd29e1ee8e2739beabab7a3b86544baaaa2/crates/horizon-mod-vocab/src/hooks/player_command.rs) |
+| Mining, placement and drops | [break_block](https://github.com/horizon-rust/horizon/blob/d46e9fd29e1ee8e2739beabab7a3b86544baaaa2/crates/horizon-mod-vocab/src/hooks/break_block.rs) and [entity_place](https://github.com/horizon-rust/horizon/blob/d46e9fd29e1ee8e2739beabab7a3b86544baaaa2/crates/horizon-mod-vocab/src/hooks/entity_place.rs) |
+| Inventory, XP and player state | [player methods](https://github.com/horizon-rust/horizon/blob/d46e9fd29e1ee8e2739beabab7a3b86544baaaa2/crates/horizon-mod-vocab/src/host/players.rs) |
+| Combat and mobs | [living_death](https://github.com/horizon-rust/horizon/blob/d46e9fd29e1ee8e2739beabab7a3b86544baaaa2/crates/horizon-mod-vocab/src/hooks/living_death.rs) and [mob_spawned](https://github.com/horizon-rust/horizon/blob/d46e9fd29e1ee8e2739beabab7a3b86544baaaa2/crates/horizon-mod-vocab/src/hooks/mob_spawned.rs) |
+| Timed work and world access | [server_tick](https://github.com/horizon-rust/horizon/blob/d46e9fd29e1ee8e2739beabab7a3b86544baaaa2/crates/horizon-mod-vocab/src/hooks/server_tick.rs) and [level methods](https://github.com/horizon-rust/horizon/blob/d46e9fd29e1ee8e2739beabab7a3b86544baaaa2/crates/horizon-mod-vocab/src/host/levels.rs) |
+| Persistent configuration and data | [config_files and data_files](https://github.com/horizon-rust/horizon/blob/d46e9fd29e1ee8e2739beabab7a3b86544baaaa2/crates/horizon-mod-vocab/src/host/config.rs) |
 
 ### Verify a build
 
 From the checkout, run the SDK tests and validate the examples. The last command requires prepared
 26.4.1 resources and the generated two-plugin bundle. It starts an isolated, loopback-only server with
-a fresh world. For the login check, supply `--bots target/fast/horizon-bots.exe` if built.
+a fresh world and writes EULA acceptance there. Run it only if you agree to the
+[Minecraft EULA](https://aka.ms/MinecraftEULA). For the login check, supply `--bots target/fast/horizon-bots.exe` if built.
 
 ```powershell
-cargo test --locked -p siderite-plugin-sdk
-cargo run --locked -p siderite-plugin-sdk -- check examples/plugins
+cargo test --locked --manifest-path target/siderite/Cargo.toml -p siderite-plugin-sdk
+cargo run --locked --manifest-path target/siderite/Cargo.toml -p siderite-plugin-sdk -- check examples/plugins
 python tools/siderite_plugin_smoke.py --engine .local/custom-bin/horizon-engine.exe --native counter votes
 ```
 

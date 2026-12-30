@@ -1,6 +1,16 @@
 # Changelog
 
-## Unreleased
+## 0.2.0 - 2026-12-30
+
+- Join with Minecraft Java Edition **26.4.1** (protocol 779). Prepare fresh
+  resources and test a backup copy of any older world before upgrading.
+- Linux x86_64 and ARM64 archives include the server, engine, resource preparer,
+  plugin CLI and the exact Siderite and Horizon revisions. No game data is bundled.
+- The [installers](README.md#installers) and Pterodactyl egg now build from the
+  pinned Horizon source with Siderite's changes applied separately. Updates
+  require an explicit install. Keep a copy of the previous build.
+- Parallel ticks are on by default. Large autosaves spread work over multiple
+  ticks. See [measurements](BENCHMARKS.md) and [known gaps](KNOWN-GAPS.md).
 
 - Dedicated servers can load [TOML plugins](docs/plugins.md), refresh their commands and rules
   with `splugins reload`, and build custom engines using the Rust plugin SDK.

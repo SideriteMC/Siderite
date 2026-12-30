@@ -24,13 +24,13 @@ tokens, player IPs and the server folder removed.
   Velocity forwarding, the whitelist and ban lists).
 - The engine: crashes, memory-safety problems, and authentication/parity bugs that let a player
   cheat or crash the server.
-- The install scripts and packaging (Dockerfile, Pterodactyl egg, AMP template, service units).
+- The install scripts and packaging (Linux and Windows installers, Pterodactyl egg).
 
 ## What is not in scope
 
-- Gameplay exploits vanilla Minecraft 26.3 shares: report those to Mojang.
+- Gameplay exploits vanilla Minecraft 26.4.1 shares: report those to Mojang.
 - Anything that needs the panel or API deliberately exposed to the open internet. The docs say not
-  to do that (`docs/hosting.md`); the panel has no passwords by design and the API is guarded by a
+  to do that (`horizon/docs/hosting.md`); the panel has no passwords by design and the API is guarded by a
   token.
 - Third-party mods you installed (native mods run unsandboxed).
 

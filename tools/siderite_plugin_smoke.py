@@ -9,6 +9,10 @@ import tempfile
 import threading
 import time
 
+import sys
+
+if (Path(__file__).resolve().parents[1] / "horizon").is_dir():
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "target/siderite/tools"))
 import lab
 
 ROOT = lab.ROOT

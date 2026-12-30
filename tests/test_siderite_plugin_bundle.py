@@ -42,10 +42,14 @@ class BundleTests(unittest.TestCase):
         self.host = next(line.split(": ", 1)[1] for line in
                          subprocess.check_output(["rustc", "-vV"], text=True).splitlines()
                          if line.startswith("host: "))
-        env = mock.patch.dict(os.environ, {"CARGO_TARGET_DIR": str(self.root / "target"),
-                                           "CARGO_NET_OFFLINE": "true"})
-        env.start()
-        self.addCleanup(env.stop)
+        # Restoring the entire Windows environment can drop empty Git config values.
+        for key in ("CARGO_BUILD_TARGET", "CARGO_TARGET_DIR", "CARGO_NET_OFFLINE"):
+            if key in os.environ:
+                self.addCleanup(os.environ.__setitem__, key, os.environ[key])
+            else:
+                self.addCleanup(os.environ.pop, key, None)
+        os.environ["CARGO_TARGET_DIR"] = str(self.root / "target")
+        os.environ["CARGO_NET_OFFLINE"] = "true"
         os.environ.pop("CARGO_BUILD_TARGET", None)
         project = mock.patch.object(builder, "project", small_project)
         project.start()
@@ -67,6 +71,7 @@ class BundleTests(unittest.TestCase):
         mod = output / "horizon-native-mods/probe"
         data = tomllib.loads((mod / "horizon-mod.toml").read_text(encoding="utf-8"))
         self.assertEqual((data["id"], data["version"], data["side"]), ("probe", "1.2.3", "server"))
+        self.assertEqual(data["native"]["game"], "26.4.1")
         self.assertNotIn(marker, (mod / "src/lib.rs").read_text(encoding="utf-8"))
 
     def test_explicit_target_without_an_old_executable(self):

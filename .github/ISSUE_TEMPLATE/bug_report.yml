@@ -1,5 +1,5 @@
 name: Bug report
-description: Something broken, crashing, or different from vanilla Minecraft 26.3
+description: Something broken, crashing, or different from vanilla Minecraft 26.4.1
 labels: ["bug", "needs-info"]
 body:
   - type: markdown
@@ -19,7 +19,7 @@ body:
     id: expected
     attributes:
       label: What you expected
-      description: What vanilla Minecraft 26.3 or the docs do instead.
+      description: What vanilla Minecraft 26.4.1 or the docs do instead.
     validations:
       required: true
   - type: textarea
@@ -54,7 +54,7 @@ body:
     id: minecraft
     attributes:
       label: Minecraft version
-      placeholder: "26.3"
+      placeholder: "26.4.1"
     validations:
       required: true
   - type: input
