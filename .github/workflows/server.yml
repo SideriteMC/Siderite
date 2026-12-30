@@ -11,6 +11,11 @@ on:
 permissions:
   contents: read
 
+# Only a newer revision of the same PR can supersede its server checks.
+concurrency:
+  group: siderite-server-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   packaging:
     runs-on: blacksmith-4vcpu-ubuntu-2404
