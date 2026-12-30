@@ -29,7 +29,7 @@ jobs:
   build:
     runs-on: blacksmith-4vcpu-ubuntu-2204
     timeout-minutes: 120
-    steps:
+    steps: &server_steps
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           submodules: true
@@ -49,6 +49,34 @@ jobs:
           cargo run --locked -- build
           git -C horizon diff --exit-code HEAD
           test -z "$(git -C horizon status --porcelain)"
+      - name: Package the verified Linux distribution
+        if: github.event_name != 'schedule'
+        run: |
+          set -euo pipefail
+          arch=$(uname -m)
+          echo "ARCH=$arch" >> "$GITHUB_ENV"
+          pin=$(git -C horizon rev-parse HEAD)
+          dir="dist/siderite-${GITHUB_SHA:0:12}-${pin:0:12}-release"
+          test "$(cat "$dir/SIDERITE_REVISION")" = "$GITHUB_SHA"
+          test "$(cat "$dir/HORIZON_REVISION")" = "$pin"
+          for program in horizon-server horizon-engine horizon-prepare siderite-plugin; do
+            test -x "$dir/$program"
+          done
+          archive="siderite-server-linux-$arch.tar.gz"
+          tar -czf "$archive" -C "$dir" .
+          sha256sum "$archive" > "$archive.sha256"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: github.event_name != 'schedule'
+        with:
+          name: siderite-linux-${{ env.ARCH }}
+          path: siderite-server-linux-*.tar.gz*
+          if-no-files-found: error
+          compression-level: 0
       - name: Test upstream main without changing the pin
-        if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+        if: github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && runner.arch == 'X64')
         run: cargo run --locked -- check-upstream
+  build-arm:
+    if: github.event_name != 'schedule'
+    runs-on: blacksmith-4vcpu-ubuntu-2404-arm
+    timeout-minutes: 120
+    steps: *server_steps

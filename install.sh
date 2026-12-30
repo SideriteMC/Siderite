@@ -167,7 +167,7 @@ run_server() {
     umask 077
     local dir="$HOME/SideriteServer-26.4.1" java_arch src
     # Fetch the Siderite layer with its pinned Horizon revision.
-    local source_ref="${SIDERITE_SOURCE_REF:-readme-only}"
+    local source_ref="${SIDERITE_SOURCE_REF:-main}"
     case "$(uname -sm)" in
         "Linux x86_64") java_arch=x64 ;;
         "Linux aarch64") java_arch=aarch64 ;;

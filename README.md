@@ -2,7 +2,16 @@
 
 Siderite is a **Minecraft Java Edition 26.4.1 dedicated server** in Rust. Players
 can join with a vanilla client. The server builds on a pinned revision of
-[Horizon](https://github.com/horizon-rust/horizon).
+[Horizon](https://github.com/horizon-rust/horizon). Java is used for resource
+preparation. The running server uses no JVM.
+
+**[Download Siderite 0.2.0](https://github.com/SideriteMC/Siderite/releases/tag/v0.2.0)** · [Linux setup](#linux-download) · [Installers](#installers) · [Benchmarks](BENCHMARKS.md) · [Known gaps](KNOWN-GAPS.md) · [Changelog](CHANGELOG.md)
+
+This is an early release. Start with a new world or a copy of your save.
+Back up your original world separately and prepare fresh 26.4.1 resources.
+Paper, Bukkit and Spigot JARs are unsupported.
+
+## Server features
 
 - Check latency with `/ping` and toggle your own health display with `/tpsbar`.
   Admins can use `/tps` or toggle bars for other players. Region-threaded servers
@@ -13,8 +22,33 @@ can join with a vanilla client. The server builds on a pinned revision of
   large autosaves spread chunk work over several ticks and fast flight accounts
   for slow server ticks. Elytra can glide in lava. Legacy potion IDs are repaired
   when reading and saving inventories.
-- Horizon supplies the optional [item ledger](https://github.com/horizon-rust/horizon/blob/main/docs/antidupe.md),
+- Horizon supplies the optional [item ledger](https://github.com/horizon-rust/horizon/blob/d46e9fd29e1ee8e2739beabab7a3b86544baaaa2/docs/antidupe.md),
   backups, web panel and chat, player and world hooks.
+
+## Linux download
+
+Download the `.tar.gz` matching `uname -m` (`x86_64` or `aarch64`) and
+`SHA256SUMS` from the [release](https://github.com/SideriteMC/Siderite/releases/tag/v0.2.0).
+Keep them together in a fresh directory. Use your own Minecraft Java Edition
+26.4.1 installation, played once, the matching server JAR and JDK 25. On a
+headless machine you can also copy the prepared `resources` folder from
+your desktop and skip the preparation command.
+
+```sh
+sha256sum --check --ignore-missing SHA256SUMS
+server="$HOME/SideriteServer-0.2.0"
+mkdir -p "$server/bin"
+tar -xzf "siderite-server-linux-$(uname -m).tar.gz" -C "$server/bin"
+"$server/bin/horizon-prepare" --prepare --server-jar /path/to/server.jar --output "$server/resources"
+"$server/bin/horizon-server" --dir "$server" init
+"$server/bin/horizon-server" --dir "$server" run
+```
+
+Replace the JAR path with your own. Keep the unpacked files together.
+Review the [Minecraft EULA](https://aka.ms/MinecraftEULA) at setup.
+After `Done`, join with Java Edition 26.4.1 at `localhost:25565` on the same
+machine. Type `stop` in the console to save and shut down. To restart, rerun
+the final command.
 
 ## Build from source
 
@@ -23,10 +57,13 @@ On Windows use the Visual Studio C++ Build Tools and Windows SDK. On Linux and
 macOS install the platform's C/C++ development tools.
 
 ```sh
-git clone --branch readme-only --recurse-submodules https://github.com/SideriteMC/Siderite.git
+git clone --branch main --recurse-submodules https://github.com/SideriteMC/Siderite.git
 cd Siderite
 cargo run --locked -- build
 ```
+
+To rebuild this release exactly, use `--branch v0.2.0` in place of `--branch main`.
+GitHub's automatic source archives omit the Horizon submodule.
 
 Already cloned? Run `git submodule update --init --checkout -- horizon` after switching
 branches or pulling changes. For an unoptimized local build, run
@@ -58,7 +95,7 @@ dependencies, prepares resources from Mojang and starts a server in
 only if you agree. This quick start uses online authentication and no whitelist.
 
 For Pterodactyl, import the [server egg](packaging/server/siderite-egg.json).
-It fetches this branch and the exact Horizon pin, verifies the server, and prepares
+It fetches `main` and the exact Horizon pin, verifies the server, and prepares
 resources before replacing the managed binaries. Accept the EULA in Startup
 if you agree. The panel owns the port. Reinstalling keeps the previous binaries
 in a hidden backup directory and leaves the world, configuration and plugins in place.
@@ -96,7 +133,7 @@ Review the [Minecraft EULA](https://aka.ms/MinecraftEULA) at setup. Leave accoun
 verification on and add your account to the whitelist. Once the server reports
 `Done`, join at `localhost:25565` if you kept the default port. Type `stop` to
 save and shut down. For subsequent starts use only the last command.
-See [Horizon hosting](https://github.com/horizon-rust/horizon/blob/main/docs/hosting.md) for server settings.
+See [Horizon hosting](https://github.com/horizon-rust/horizon/blob/d46e9fd29e1ee8e2739beabab7a3b86544baaaa2/docs/hosting.md) for server settings.
 
 ## Update Horizon
 
@@ -143,11 +180,11 @@ revert the pin commit, then run the same submodule command.
 | Siderite build and packaging | [src/main.rs](src/main.rs) |
 | Candidate checkout and promotion | [src/upstream.rs](src/upstream.rs) |
 | Siderite compatibility requirements | [src/compatibility.rs](src/compatibility.rs) |
-| Server CLI, supervisor, backups and panel | [horizon-server](https://github.com/horizon-rust/horizon/tree/main/crates/horizon-server/src/) |
-| Configuration, executable discovery and launch | [horizon-server-launch](https://github.com/horizon-rust/horizon/tree/main/crates/horizon-server-launch/src/) |
-| Headless engine and dedicated entry point | [horizon-game](https://github.com/horizon-rust/horizon/tree/main/crates/horizon-game/) and [dedicated](https://github.com/horizon-rust/horizon/tree/main/crates/horizon-client/src/game/interface/dedicated/) |
-| Server properties, EULA, bans and whitelist | [horizon-server-files](https://github.com/horizon-rust/horizon/tree/main/crates/horizon-server-files/) |
-| Resource preparation | [horizon-prepare](https://github.com/horizon-rust/horizon/tree/main/crates/horizon-prepare/) |
+| Server CLI, supervisor, backups and panel | [horizon-server](https://github.com/horizon-rust/horizon/tree/d46e9fd29e1ee8e2739beabab7a3b86544baaaa2/crates/horizon-server/src/) |
+| Configuration, executable discovery and launch | [horizon-server-launch](https://github.com/horizon-rust/horizon/tree/d46e9fd29e1ee8e2739beabab7a3b86544baaaa2/crates/horizon-server-launch/src/) |
+| Headless engine and dedicated entry point | [horizon-game](https://github.com/horizon-rust/horizon/tree/d46e9fd29e1ee8e2739beabab7a3b86544baaaa2/crates/horizon-game/) and [dedicated](https://github.com/horizon-rust/horizon/tree/d46e9fd29e1ee8e2739beabab7a3b86544baaaa2/crates/horizon-client/src/game/interface/dedicated/) |
+| Server properties, EULA, bans and whitelist | [horizon-server-files](https://github.com/horizon-rust/horizon/tree/d46e9fd29e1ee8e2739beabab7a3b86544baaaa2/crates/horizon-server-files/) |
+| Resource preparation | [horizon-prepare](https://github.com/horizon-rust/horizon/tree/d46e9fd29e1ee8e2739beabab7a3b86544baaaa2/crates/horizon-prepare/) |
 
 Keep Siderite code outside `horizon/`. The [SDK](crates/siderite-plugin-sdk) uses
 Horizon hooks. [Additional Rust modules](siderite/modules) mirror their build
@@ -161,8 +198,8 @@ with default features disabled and packaged as `horizon-engine`.
 ## Credits
 
 Built on the work of the [Horizon Team and contributors](https://github.com/horizon-rust/horizon/graphs/contributors).
-See [NOTICE.md](NOTICE.md), the [LGPL-3.0-or-later license](https://github.com/horizon-rust/horizon/blob/main/LICENSE),
-[earlier MIT work](https://github.com/horizon-rust/horizon/blob/main/LICENSES/MIT.txt) and [third-party notices](https://github.com/horizon-rust/horizon/blob/main/THIRD_PARTY_NOTICES.md).
+See [NOTICE.md](NOTICE.md), the [LGPL-3.0-or-later license](https://github.com/horizon-rust/horizon/blob/d46e9fd29e1ee8e2739beabab7a3b86544baaaa2/LICENSE),
+[earlier MIT work](https://github.com/horizon-rust/horizon/blob/d46e9fd29e1ee8e2739beabab7a3b86544baaaa2/LICENSES/MIT.txt) and [third-party notices](https://github.com/horizon-rust/horizon/blob/d46e9fd29e1ee8e2739beabab7a3b86544baaaa2/THIRD_PARTY_NOTICES.md).
 
 Siderite is independent of the Horizon Team. No Mojang files are distributed.
 NOT AN OFFICIAL MINECRAFT PRODUCT. NOT APPROVED BY OR ASSOCIATED WITH MOJANG OR MICROSOFT.
