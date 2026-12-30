@@ -51,6 +51,16 @@ jobs:
           cargo fmt --all --check
           cargo clippy --locked --all-targets -- -D warnings
           cargo test --locked
+      # The builder assembles a fresh worktree, but puts Cargo output here.
+      # Rebuild workspace crates and run all checks even on an exact hit.
+      - name: Reuse compiled Horizon dependencies
+        if: github.event_name != 'schedule'
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: horizon -> ../target/horizon
+          key: ${{ hashFiles('horizon/Cargo.toml', 'horizon/Cargo.lock', 'siderite/integration.patch', 'crates/siderite-plugin-sdk/Cargo.toml') }}
+          cache-bin: false
+          save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
       - name: Verify the pinned server
         if: github.event_name != 'schedule'
         run: |
