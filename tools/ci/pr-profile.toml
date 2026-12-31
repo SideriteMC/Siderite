@@ -8,9 +8,16 @@ codegen-units = 64
 [profile.release.package."*"]
 opt-level = 0
 
-# These packages override the workspace codegen setting in Horizon.
+# Avoid optimizing the large client libraries in the PR smoke distribution.
+# The executables, server, simulation and plugin SDK keep optimization.
 [profile.release.package.horizon-client]
+opt-level = 0
 codegen-units = 128
 
 [profile.release.package.horizon-client-render]
+opt-level = 0
+codegen-units = 128
+
+[profile.release.package.horizon-client-lib]
+opt-level = 0
 codegen-units = 128
