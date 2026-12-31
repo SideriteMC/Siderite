@@ -125,6 +125,7 @@ fn verify_server(
         ensure!(status.success(), "cargo {task} failed for {packages:?}");
         Ok(())
     };
+    let parallel = release && env::var("SIDERITE_PARALLEL_BUILD").as_deref() == Ok("1");
     let test = |packages: &[&str]| cargo(target, "test", packages);
     let engine_tests = || {
         test(&[
@@ -134,26 +135,33 @@ fn verify_server(
             "horizon-command",
             "--quiet",
         ])?;
-        test(&["-p", "horizon-items", "--lib", "a_potion_named_item_id"])?;
-        test(&[
-            "-p",
-            "horizon-client-render",
-            "-p",
-            "horizon-client-lib",
-            "--no-default-features",
-            "--lib",
-            "--",
-            "streaming::admission::",
-            "clock::siderite::",
-            "tps_commands_are_always_in_the_network_tree",
-            "a_lagged_tick_batch_does_not_teleport_a_fast_flyer_back",
-        ])
+        test(&["-p", "horizon-items", "--lib", "a_potion_named_item_id"])
+    };
+    // The client tests have a separate feature graph. Avoid serializing them
+    // on the same debug output lock as the command, item and server tests.
+    let client_tests = |dir: &Path| {
+        cargo(
+            dir,
+            "test",
+            &[
+                "-p",
+                "horizon-client-render",
+                "-p",
+                "horizon-client-lib",
+                "--no-default-features",
+                "--lib",
+                "--",
+                "streaming::admission::",
+                "clock::siderite::",
+                "tps_commands_are_always_in_the_network_tree",
+                "a_lagged_tick_batch_does_not_teleport_a_fast_flyer_back",
+            ],
+        )
     };
     let server_tests = || test(&server_test_args());
 
     // The two release feature sets must stay separate. Give the tools their
     // own Cargo lock when building concurrently. Tests use the debug profile.
-    let parallel = release && env::var("SIDERITE_PARALLEL_BUILD").as_deref() == Ok("1");
     let separate_tools = target.join("tools");
     let tools_target = if parallel {
         separate_tools.as_path()
@@ -193,13 +201,16 @@ fn verify_server(
         std::thread::scope(|scope| -> Result<()> {
             let engine = scope.spawn(engine);
             let tools = scope.spawn(tools);
+            let client = scope.spawn(|| client_tests(&target.join("client-tests")));
             engine_tests()?;
             server_tests()?;
+            client.join().expect("client tests panicked")?;
             tools.join().expect("tools build panicked")?;
             engine.join().expect("engine build panicked")
         })?;
     } else {
         engine_tests()?;
+        client_tests(target)?;
         tools()?;
         engine()?;
     }
