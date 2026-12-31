@@ -135,6 +135,21 @@ index 0b8b9931..d9d2fd2c 100644
  #[derive(Clone)]
  struct Segment {
      generation: u64,
+diff --git a/crates/horizon-client-lib/Cargo.toml b/crates/horizon-client-lib/Cargo.toml
+index 7a4e9069..68e27531 100644
+--- a/crates/horizon-client-lib/Cargo.toml
++++ b/crates/horizon-client-lib/Cargo.toml
+@@ -194,6 +194,10 @@ path = "../horizon-client/examples/mob_spawn_bench.rs"
+ name = "gen_light_bench"
+ path = "../horizon-client/examples/gen_light_bench.rs"
+ 
++[[example]]
++name = "worldgen_throughput"
++path = "../horizon-client/examples/worldgen_throughput.rs"
++
+ [[example]]
+ name = "distant_mesh_bench"
+ path = "../horizon-client/examples/distant_mesh_bench.rs"
 diff --git a/crates/horizon-client-render/src/streaming.rs b/crates/horizon-client-render/src/streaming.rs
 index 11ac43eb..401ec435 100644
 --- a/crates/horizon-client-render/src/streaming.rs
