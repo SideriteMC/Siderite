@@ -2,7 +2,7 @@ name: Siderite server
 
 on:
   push:
-    branches: [readme-only, main]
+    branches: [readme-only, main, ci/tune-ci-replay-20261230]
   pull_request:
   workflow_dispatch:
   schedule:
@@ -68,7 +68,7 @@ jobs:
           workspaces: horizon -> ../target/horizon
           key: parallel-${{ hashFiles('horizon/Cargo.toml', 'horizon/Cargo.lock', 'siderite/integration.patch', 'crates/siderite-plugin-sdk/Cargo.toml') }}
           cache-bin: false
-          save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+          save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/ci/tune-ci-replay-20261230' }}
       - name: Verify the pinned server
         if: github.event_name != 'schedule'
         env:
