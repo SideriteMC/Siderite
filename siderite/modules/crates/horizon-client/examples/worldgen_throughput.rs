@@ -18,7 +18,7 @@ use horizon_client::{
     world::World,
 };
 use horizon_core::{
-    nbt::{Limits, Tag},
+    nbt::{Limits, Tag, write_named_into},
     position::ChunkPos,
 };
 use horizon_threads::jobs::PerWorker;
@@ -31,6 +31,7 @@ use horizon_world::{
 };
 use rayon::prelude::*;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
     hash::{DefaultHasher, Hash, Hasher},
@@ -50,6 +51,9 @@ type Record = (ChunkPos, ChunkRecord);
 static ALLOCATOR: horizon_threads::GameAllocator = horizon_threads::GAME_ALLOCATOR;
 
 struct Bench {
+    codec: Compression,
+    tile: usize,
+    seed: i64,
     terrain: Arc<VanillaTerrain>,
     light: Arc<LightTables>,
     registry: &'static BlockRegistry,
@@ -116,7 +120,7 @@ impl Bench {
             Streaming::new(self.terrain.clone(), context, rayon::current_num_threads());
         stream.mesh = false;
         stream.radius = -1;
-        let mut world = World::new(BlockStateId(0), 0);
+        let mut world = World::new(BlockStateId(0), self.seed);
         let mut chunks = Vec::with_capacity(side * side);
         let high = low + side as i32 - 1;
         for z in low..=high {
@@ -140,29 +144,65 @@ impl Bench {
                 stream.wait(Duration::from_millis(2));
             }
         }
-        Ok(chunks)
+        // Streaming moves block entities out of resident chunks at install.
+        // Snapshot the live store exactly as a save would.
+        Ok(save::chunks_with_revised_block_entities(
+            &chunks,
+            &world.block_entities,
+            &world.block_names,
+        )
+        .into_iter()
+        .map(Arc::new)
+        .collect())
     }
 
-    fn batch(&self, low: i32, side: usize, start: Instant) -> (Vec<Arc<Chunk>>, Value) {
+    fn batch(&self, low: i32, side: usize, start: Instant) -> (Vec<Arc<Chunk>>, Value, Value) {
         // One ring for lighting, another for decoration that crosses an edge,
         // and a third to supply those decorators with all nine neighbours.
         let stride = side + 6;
         let workers = PerWorker::new(rayon::current_num_threads());
-        let grid: Vec<_> = (0..stride * stride)
-            .into_par_iter()
-            .map(|i| {
-                let x = low - 3 + (i % stride) as i32;
-                let z = low - 3 + (i / stride) as i32;
-                let p = workers.with(
-                    rayon::current_thread_index().unwrap_or_default(),
-                    || self.terrain.worker(),
-                    |worker| self.terrain.proto(worker, x, z),
-                );
-                assert!(self.terrain.generated(&p), "generation failed at {x},{z}");
-                Mutex::new(Some(p))
-            })
-            .collect();
+        let grid: Vec<_> = (0..stride * stride).map(|_| Mutex::new(None)).collect();
+        // Keep nearby carver origins and climate samples hot on one worker.
+        // Only independent terrain moves. Decoration still sees the same grid.
+        let tile = self.tile.min(stride);
+        let tiles = stride.div_ceil(tile);
+        (0..tiles * tiles).into_par_iter().for_each(|id| {
+            let left = id % tiles * tile;
+            let top = id / tiles * tile;
+            workers.with(
+                rayon::current_thread_index().unwrap_or_default(),
+                || self.terrain.worker(),
+                |worker| {
+                    for j in (top..(top + tile).min(stride)).rev() {
+                        for k in (left..(left + tile).min(stride)).rev() {
+                            let x = low - 3 + k as i32;
+                            let z = low - 3 + j as i32;
+                            let p = self.terrain.proto(worker, x, z);
+                            assert!(self.terrain.generated(&p), "generation failed at {x},{z}");
+                            *grid[j * stride + k].lock().unwrap() = Some(p);
+                        }
+                    }
+                },
+            );
+        });
         let proto = start.elapsed().as_secs_f64();
+        let mut totals = [0.0; 5];
+        let mut generated = 0;
+        for id in 0..rayon::current_num_threads() {
+            workers.with_existing(id, |worker| {
+                let t = worker.stage_timings();
+                generated += t.chunks;
+                for (sum, time) in
+                    totals
+                        .iter_mut()
+                        .zip([t.biomes, t.structures, t.noise, t.surface, t.carvers])
+                {
+                    *sum += time.as_secs_f64();
+                }
+            });
+        }
+        assert_eq!(generated as usize, grid.len());
+        let [biomes, structures, fused, surface, carvers] = totals;
         let jobs = Decoration {
             terrain: &self.terrain,
             workers: &workers,
@@ -212,26 +252,35 @@ impl Bench {
             .collect();
         (
             result,
-            json!({"terrain":proto,"decoration":decorated-proto,"finish":finished-decorated,
+            json!({"terrain":proto,
+                    "decoration":decorated-proto,"finish":finished-decorated,
                     "light":start.elapsed().as_secs_f64()-finished}),
+            json!({"tile":tile,"generated":generated,"terrain_worker_s":{
+                "biomes":biomes,"structures":structures,"fused":fused,"surface":surface,"carvers":carvers}}),
         )
     }
 
     fn run(&self, center: i32, side: usize) -> io::Result<()> {
         let low = center / 16 - side as i32 / 2;
         let start = Instant::now();
-        let (chunks, mut stages) = if let Some(context) = &self.streaming {
+        let (chunks, mut stages, profile) = if let Some(context) = &self.streaming {
             let chunks = self.stream(context.clone(), low, side)?;
-            (chunks, json!({"stream": start.elapsed().as_secs_f64()}))
+            (
+                chunks,
+                json!({"stream": start.elapsed().as_secs_f64()}),
+                Value::Null,
+            )
         } else {
             self.batch(low, side, start)
         };
         let lit = start.elapsed().as_secs_f64();
         let records = chunks
             .par_iter()
-            .map(|chunk| {
+            .map_init(Vec::new, |buffer, chunk| {
                 let root = save::encode(chunk, self.registry, &self.biomes);
-                let record = ChunkRecord::from_nbt(&root, Compression::Zlib, 1, Limits::saved())?;
+                buffer.clear();
+                write_named_into(&root, Limits::saved(), buffer).map_err(io::Error::other)?;
+                let record = ChunkRecord::from_bytes(buffer, self.codec, 1)?;
                 Ok((ChunkPos::new(chunk.x, chunk.z), record))
             })
             .collect::<io::Result<Vec<Record>>>()?;
@@ -261,11 +310,26 @@ impl Bench {
                 file.finish()
             })?;
         let saved = start.elapsed().as_secs_f64();
+        let bytes = regions
+            .keys()
+            .map(|key| std::fs::metadata(path(key)).map(|m| m.len()))
+            .sum::<io::Result<u64>>()?;
+        let mut digest = Sha256::new();
+        for batch in regions.values() {
+            for (p, r) in batch {
+                digest.update(p.pack().to_le_bytes());
+                digest.update((r.compressed.len() as u64).to_le_bytes());
+                digest.update(&r.compressed);
+            }
+        }
 
         // Reopen every file and decode every requested position outside both timers.
-        let verified = regions
+        let checks = regions
             .par_iter()
-            .map(|(key, batch)| -> io::Result<usize> {
+            .map(|(key, batch)| -> io::Result<_> {
+                let mut hash = Sha256::new();
+                let mut buffer = Vec::new();
+                let mut entities = 0;
                 let mut file = RegionFile::open_strict(path(key))?;
                 assert_eq!(file.chunks().count(), batch.len());
                 for (pos, expected) in batch {
@@ -273,7 +337,9 @@ impl Bench {
                         .read(*pos)?
                         .ok_or_else(|| io::Error::other("missing chunk"))?;
                     assert!(record.compressed == expected.compressed);
-                    let root = record.nbt(Limits::saved())?;
+                    assert_eq!(record.compression, expected.compression);
+                    assert_eq!(record.timestamp, expected.timestamp);
+                    let mut root = record.nbt(Limits::saved())?;
                     assert_eq!(root.tag.get("isLightOn"), Some(&Tag::Byte(1)));
                     assert_eq!(
                         root.tag.get("status"),
@@ -297,10 +363,30 @@ impl Bench {
                             "block, biome or light mismatch at {pos:?} section {i}"
                         );
                     }
+                    // Live block entities come from a hash map. Compare the entire
+                    // decoded record, ignoring only their iteration order.
+                    if let Tag::Compound(fields) = &mut root.tag
+                        && let Some(Tag::List(list)) = fields.get_mut(&"block_entities".into())
+                    {
+                        entities += list.len();
+                        list.sort_by_cached_key(|tag| {
+                            ["x", "y", "z"].map(|k| save::number(tag.get(k)))
+                        });
+                    }
+                    buffer.clear();
+                    write_named_into(&root, Limits::saved(), &mut buffer)
+                        .map_err(io::Error::other)?;
+                    hash.update(&buffer);
                 }
-                Ok(batch.len())
+                Ok((batch.len(), entities, hash.finalize()))
             })
-            .sum::<io::Result<usize>>()?;
+            .collect::<io::Result<Vec<_>>>()?;
+        let verified: usize = checks.iter().map(|c| c.0).sum();
+        let entities: usize = checks.iter().map(|c| c.1).sum();
+        let mut nbt = Sha256::new();
+        for (_, _, hash) in checks {
+            nbt.update(hash);
+        }
         assert_eq!(verified, side * side);
         // Compare terrain across schedulers independently of NBT field order.
         let hashes: Vec<_> = chunks
@@ -328,11 +414,14 @@ impl Bench {
         println!(
             "{}",
             json!({
-                "seed":SEED,"center_blocks":[center,center],"side":side,"workers":rayon::current_num_threads(),
+                "seed":self.seed,"center_blocks":[center,center],"side":side,"workers":rayon::current_num_threads(),
                 "verified":verified,"regions":regions.len(),"packed_s":packed,"saved_s":saved,
+                "block_entities":entities,"nbt_sha256":format!("{:x}",nbt.finalize()),"region_bytes":bytes,
+                "compression":if self.codec==Compression::Lz4 {"lz4"} else {"zlib"},
                 "packed_cps":verified as f64/packed,"saved_cps":verified as f64/saved,
                 "mode":if self.streaming.is_some() {"stream"} else {"batch"},
-                "checksum":format!("{:016x}",h.finish()),"stages_s":stages
+                "checksum":format!("{:016x}",h.finish()),"records_sha256":format!("{:x}",digest.finalize()),
+                "stages_s":stages,"profile":profile
             })
         );
         Ok(())
@@ -343,19 +432,25 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = std::env::args().skip(1);
     let root = PathBuf::from(
         args.next()
-            .ok_or("worldgen_throughput RESOURCES [WORKERS] [--smoke] [--stream]")?,
+            .ok_or("worldgen_throughput RESOURCES [WORKERS] [--smoke] [--stream] [--lz4] [--tile N] [--seed N]")?,
     );
     let workers: usize = args.next().as_deref().unwrap_or("16").parse()?;
     let (mut smoke, mut stream) = (false, false);
-    for arg in args {
+    let mut codec = Compression::Zlib;
+    let mut tile = 6;
+    let mut seed = SEED;
+    while let Some(arg) = args.next() {
         match arg.as_str() {
+            "--tile" => tile = args.next().ok_or("missing tile size")?.parse()?,
+            "--seed" => seed = args.next().ok_or("missing seed")?.parse()?,
             "--smoke" => smoke = true,
             "--stream" => stream = true,
+            "--lz4" => codec = Compression::Lz4,
             _ => return Err(format!("unknown argument {arg}").into()),
         }
     }
-    if workers == 0 {
-        return Err("expected positive worker count".into());
+    if workers == 0 || tile == 0 {
+        return Err("expected positive worker count and tile size".into());
     }
     horizon_threads::jobs::configure(workers);
     rayon::ThreadPoolBuilder::new()
@@ -376,7 +471,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             biomes: &biomes,
             item_data: &item_data,
         },
-        SEED,
+        seed,
     )?;
     let light = Arc::new(LightTables::load(&root, registry, &facts)?);
     let streaming = if stream {
@@ -400,6 +495,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         None
     };
     let bench = Bench {
+        codec,
+        seed,
+        tile,
         terrain: Arc::new(terrain),
         light,
         registry,

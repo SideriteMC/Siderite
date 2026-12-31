@@ -1683,6 +1683,62 @@ index c5ffa076..d7c84ae3 100644
            "path": "",
            "resources": "",
            "restart_on_crash": true
+diff --git a/crates/horizon-world/src/region.rs b/crates/horizon-world/src/region.rs
+index e7227042..e33bbfea 100644
+--- a/crates/horizon-world/src/region.rs
++++ b/crates/horizon-world/src/region.rs
+@@ -1573,7 +1573,7 @@ static NEXT_TEMP: AtomicU32 = AtomicU32::new(0);
+ /// Writes a complete new region to a temporary sibling, then publishes it with
+ /// an atomic, non-overwriting hard link. Drop rolls back unpublished files.
+ pub struct RegionWriter {
+-    file: File,
++    file: io::BufWriter<File>,
+     temporary: PathBuf,
+     destination: PathBuf,
+     position: ChunkPos,
+@@ -1617,7 +1617,7 @@ impl RegionWriter {
+             }
+         };
+         let mut writer = Self {
+-            file,
++            file: io::BufWriter::with_capacity(256 * 1024, file),
+             temporary,
+             destination,
+             position,
+@@ -1667,8 +1667,6 @@ impl RegionWriter {
+             file.write_all(&record.compressed)?;
+             file.sync_all()?;
+         }
+-        self.file
+-            .seek(SeekFrom::Start(u64::from(self.next_sector) * SECTOR as u64))?;
+         let len = if external {
+             1
+         } else {
+@@ -1680,6 +1678,10 @@ impl RegionWriter {
+         if !external {
+             self.file.write_all(&record.compressed)?;
+         }
++        // New regions are append-only until the header is installed. Fill the
++        // sector here so consecutive records can share a single buffered write.
++        let padding = sectors as usize * SECTOR - (len as usize + 4);
++        self.file.write_all(&ZERO_PAD[..padding])?;
+         self.offsets[i] = self.next_sector << 8 | sectors;
+         self.timestamps[i] = record.timestamp;
+         self.next_sector += sectors;
+@@ -1696,10 +1698,9 @@ impl RegionWriter {
+         if self.failed {
+             return Err(invalid("cannot publish a failed region writer"));
+         }
+-        self.file
+-            .set_len(u64::from(self.next_sector) * SECTOR as u64)?;
+-        write_region_header(&mut self.file, &self.offsets, &self.timestamps)?;
+-        self.file.sync_all()?;
++        self.file.flush()?;
++        write_region_header(self.file.get_mut(), &self.offsets, &self.timestamps)?;
++        self.file.get_ref().sync_all()?;
+         // Hard-link publication fails atomically if another writer won the name.
+         fs::hard_link(&self.temporary, &self.destination)?;
+         self.committed = true;
 diff --git a/docs/api/server-reference.md b/docs/api/server-reference.md
 index 574cd1da..13dd79e0 100644
 --- a/docs/api/server-reference.md
