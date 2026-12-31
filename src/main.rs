@@ -120,6 +120,12 @@ fn verify_server(
             sandbox.isolate_tests(&mut cmd)?;
         } else if release {
             cmd.arg("--release");
+            if env::var("SIDERITE_PR_BUILD").as_deref() == Ok("1") {
+                cmd.arg("--config").arg(concat!(
+                    env!("CARGO_MANIFEST_DIR"),
+                    "/tools/ci/pr-profile.toml"
+                ));
+            }
         }
         let status = cmd.status().context("starting Cargo in Horizon")?;
         ensure!(status.success(), "cargo {task} failed for {packages:?}");

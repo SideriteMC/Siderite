@@ -1,0 +1,16 @@
+# Optimized PR smoke binaries only. Keep the release feature sets and checks.
+[profile.release]
+opt-level = 1
+lto = "off"
+codegen-units = 64
+
+# Spend optimization time on workspace code, not downloaded dependencies.
+[profile.release.package."*"]
+opt-level = 0
+
+# These packages override the workspace codegen setting in Horizon.
+[profile.release.package.horizon-client]
+codegen-units = 128
+
+[profile.release.package.horizon-client-render]
+codegen-units = 128
