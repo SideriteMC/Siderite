@@ -7,7 +7,46 @@ patch and executes every existing test and release check on both architectures.
 Only a successful push to main can populate the cache. A miss takes the full build path.
 Scheduled upstream checks use their own disposable target and bypass the cache.
 
-## Hosted comparison
+## Parallel builds on December 31
+
+The required x64 check now runs the engine, utilities and tests concurrently.
+ARM64 uses the same steps. Both use 32 vCPUs on pushes and pull requests.
+Packaging still uses four. These are first attempts on the same Rust and
+Horizon versions as the December 30 runs, with the same release flags and tests.
+
+| Run | Required build | Last job | Runner minutes | Estimated USD |
+| --- | ---: | ---: | ---: | ---: |
+| [Previous cold](https://github.com/SideriteMC/Siderite/actions/runs/52853230295) | 22m17s | 42m54s | 65.45 | $0.407 |
+| [Parallel cold](https://github.com/SideriteMC/Siderite/actions/runs/52867105116) | 8m02s | 14m03s | 22.13 | $1.080 |
+| [Previous warm](https://github.com/SideriteMC/Siderite/actions/runs/52859789558) | 18m42s | 36m25s | 55.32 | $0.345 |
+| [Parallel warm](https://github.com/SideriteMC/Siderite/actions/runs/52869154271) | 7m17s | 13m04s | 20.43 | $1.040 |
+
+Warm feedback improved by 11m25s for the required check and 23m21s overall.
+The estimated increase was $0.695 per warm run. The two changes were measured
+together. The sample does not establish a long-term median or tail latency.
+Both parallel runs took 8s to start x64 and 11s to start ARM64. Warm restores
+took 5s and 11s. The engine compile still took 6m28s and 11m48s respectively.
+
+The [32-vCPU runners](https://docs.blacksmith.sh/blacksmith-runners/overview)
+cost [an estimated $0.064/min for x64 and $0.040/min for ARM64](https://www.blacksmith.sh/pricing).
+At their time limits, 14 x64 minutes, 25 ARM64 minutes and 5 packaging minutes
+total $1.936 at list price. Job timeouts fail the run. They cannot enforce a
+provider billing cap. Manual runs use 16 x64 vCPUs for up to 28 minutes because
+they also test upstream. Scheduled runs retain the original upstream job.
+Neither manual nor scheduled runs were replayed.
+
+Only the pinned verification step sets `SIDERITE_PARALLEL_BUILD=1`.
+The tools build uses `target/horizon/tools` so it cannot overwrite engine
+outputs. Tests use Cargo's debug profile. All three groups must succeed before
+staging and smoke testing. A deliberate engine compiler error in a disposable
+workspace returned failure, cleaned up the checkout and published nothing.
+Both hosted runs passed 612 Rust tests on each architecture and 29 Python tests.
+All four archives passed checksum, architecture, revision and inventory checks.
+To restore the lower-cost configuration, revert the workflow changes in
+`edf00ea7ae` together, including the runner sizes and timeouts. The builder
+defaults to sequential execution.
+
+## Initial cache comparison on December 30
 
 Each row is one successful first attempt. All four used Rust 1.101.0, Horizon
 `d46e9fd29e`, the same server inputs and the same three Blacksmith 4-vCPU runners.
