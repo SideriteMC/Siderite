@@ -21,3 +21,9 @@ codegen-units = 128
 [profile.release.package.horizon-client-lib]
 opt-level = 0
 codegen-units = 128
+
+[profile.release.package.horizon-mod-host]
+opt-level = 0
+
+[profile.release.package.horizon-mod-wasm]
+opt-level = 0
