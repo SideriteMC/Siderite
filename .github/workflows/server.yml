@@ -66,7 +66,7 @@ jobs:
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: horizon -> ../target/horizon
-          key: parallel-v2-${{ hashFiles('horizon/Cargo.toml', 'horizon/Cargo.lock', 'siderite/integration.patch', 'crates/siderite-plugin-sdk/Cargo.toml') }}
+          key: pr-profile-confirm-cold-${{ hashFiles('horizon/Cargo.toml', 'horizon/Cargo.lock', 'siderite/integration.patch', 'crates/siderite-plugin-sdk/Cargo.toml') }}
           cache-bin: false
           save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
       - name: Verify the pinned server
