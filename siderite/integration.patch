@@ -1334,6 +1334,459 @@ index fc32531e..472541d4 100644
  }
  
  /// Whether this process is a dedicated server, whose tree has the dedicated
+diff --git a/crates/horizon-core/src/noise/perlin.rs b/crates/horizon-core/src/noise/perlin.rs
+index 58452ae0..0535c38d 100644
+--- a/crates/horizon-core/src/noise/perlin.rs
++++ b/crates/horizon-core/src/noise/perlin.rs
+@@ -4,7 +4,7 @@ use super::{
+ };
+ use crate::{geometry::floor_i32, jmath::floor_i32_in_range, random::RandomSource};
+ use horizon_simd::{CpuWisdom, F32, Isa, Simd, Wisdom};
+-use std::sync::Arc;
++use std::sync::{Arc, OnceLock};
+ 
+ /// Constant X-, Y-, and Z-components (`PERLIN_GRADIENTS[g][axis]`) for all 16 Perlin gradients,
+ /// pre-packed as contiguous 64-byte tables so AVX-512 / AVX2 / NEON keep them hot in SIMD regs.
+@@ -152,6 +152,29 @@ pub struct PerlinNoise {
+     y0_gy_dy: [f32; 16],
+     y0_gy_dy1: [f32; 16],
+     y0_fade_y: f32,
++    /// Adjacent chunks usually evaluate this octave on the same vertical
++    /// grid. Keep one bounded, immutable set of samples for all workers.
++    vertical: OnceLock<Arc<VerticalSamples>>,
++}
++
++#[derive(Debug)]
++struct VerticalSamples {
++    key: VerticalGrid,
++    cells: Box<[i32]>,
++    fades: Box<[f32]>,
++    offsets: Box<[f32]>,
++    runs: Box<[u16]>,
++    changes: usize,
++    all_same: bool,
++}
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++struct VerticalGrid {
++    start: i32,
++    step: i32,
++    count: usize,
++    scale: u64,
++    fudge: Option<u64>,
+ }
+ 
+ impl PerlinNoise {
+@@ -184,6 +207,7 @@ impl PerlinNoise {
+             y0_gy_dy,
+             y0_gy_dy1,
+             y0_fade_y,
++            vertical: OnceLock::new(),
+         }
+     }
+     pub fn table(&self) -> &GradientTable {
+@@ -547,39 +571,93 @@ impl PerlinNoise {
+         };
+         // Every X/Z column walks the same Y coordinates, so their cells, offsets
+         // and fades are computed once per volume instead of once per column.
+-        let mut stack = ([0_i32; STACK_Y], [0.0_f32; STACK_Y], [0.0_f32; STACK_Y]);
+-        let mut heap = (Vec::new(), Vec::new(), Vec::new());
+-        let cells = scratch_slice(&mut stack.0, &mut heap.0, size_y, 0);
+-        let fades = scratch_slice(&mut stack.1, &mut heap.1, size_y, 0.0);
+-        let offsets = scratch_slice(&mut stack.2, &mut heap.2, size_y, 0.0);
+-        let mut changes = 0usize;
+-        let mut all_same_y = true;
+-        for y in 0..size_y {
+-            let input_y = f64::from(volume.coordinate(1, y)) * y_scale;
+-            let shifted_y = wrap(input_y) + self.table.offsets[1];
+-            let cell = floor_i32(shifted_y);
+-            let dy = shifted_y - f64::from(cell);
+-            let fade = smoothstep(dy as f32);
+-            // The Y offset inside the cell used for the corner values, after any fudge.
+-            let offset = match fudge_y_scale {
+-                Some(scale) => (dy - compute_fudge_y(input_y, dy, scale)) as f32,
+-                None => dy as f32,
+-            };
+-            cells[y] = cell;
+-            fades[y] = fade;
+-            offsets[y] = offset;
+-            if y > 0 {
+-                if cell != cells[y - 1] {
+-                    changes += 1;
+-                    all_same_y = false;
+-                } else if fade.to_bits() != fades[0].to_bits()
+-                    || offset.to_bits() != offsets[0].to_bits()
+-                {
+-                    all_same_y = false;
++        let key = VerticalGrid {
++            start: volume.minimum()[1],
++            step: volume.steps()[1],
++            count: size_y,
++            scale: y_scale.to_bits(),
++            fudge: fudge_y_scale.map(f64::to_bits),
++        };
++        let cacheable = BATCH && (8..=STACK_Y).contains(&size_y);
++        let cached = if cacheable { self.vertical.get() } else { None };
++        let mut stack;
++        let mut heap;
++        let mut run_stack;
++        let mut run_heap;
++        let (cells, fades, offsets, same_run, changes, all_same_y) =
++            if let Some(v) = cached.filter(|v| v.key == key) {
++                (
++                    &*v.cells,
++                    &*v.fades,
++                    &*v.offsets,
++                    &*v.runs,
++                    v.changes,
++                    v.all_same,
++                )
++            } else {
++                stack = ([0_i32; STACK_Y], [0.0_f32; STACK_Y], [0.0_f32; STACK_Y]);
++                heap = (Vec::new(), Vec::new(), Vec::new());
++                let cells = scratch_slice(&mut stack.0, &mut heap.0, size_y, 0);
++                let fades = scratch_slice(&mut stack.1, &mut heap.1, size_y, 0.0);
++                let offsets = scratch_slice(&mut stack.2, &mut heap.2, size_y, 0.0);
++                let mut changes = 0usize;
++                let mut all_same_y = true;
++                for y in 0..size_y {
++                    let input_y = f64::from(volume.coordinate(1, y)) * y_scale;
++                    let shifted_y = wrap(input_y) + self.table.offsets[1];
++                    let cell = floor_i32(shifted_y);
++                    let dy = shifted_y - f64::from(cell);
++                    let fade = smoothstep(dy as f32);
++                    // The Y offset inside the cell used for the corner values, after any fudge.
++                    let offset = match fudge_y_scale {
++                        Some(scale) => (dy - compute_fudge_y(input_y, dy, scale)) as f32,
++                        None => dy as f32,
++                    };
++                    cells[y] = cell;
++                    fades[y] = fade;
++                    offsets[y] = offset;
++                    if y > 0 {
++                        if cell != cells[y - 1] {
++                            changes += 1;
++                            all_same_y = false;
++                        } else if fade.to_bits() != fades[0].to_bits()
++                            || offset.to_bits() != offsets[0].to_bits()
++                        {
++                            all_same_y = false;
++                        }
++                    }
+                 }
+-            }
+-        }
+-        let (cells, fades, offsets) = (&*cells, &*fades, &*offsets);
++                let runs: &[u16] = if BATCH && !all_same_y {
++                    run_stack = [0_u16; STACK_Y];
++                    run_heap = Vec::new();
++                    let runs = scratch_slice(&mut run_stack, &mut run_heap, size_y, 0);
++                    runs[size_y - 1] = 1;
++                    for y in (0..size_y - 1).rev() {
++                        runs[y] = if cells[y] == cells[y + 1] {
++                            runs[y + 1].saturating_add(1)
++                        } else {
++                            1
++                        };
++                    }
++                    runs
++                } else {
++                    &[]
++                };
++                if cacheable && cached.is_none() {
++                    self.vertical.get_or_init(|| {
++                        Arc::new(VerticalSamples {
++                            key,
++                            cells: Box::from(&*cells),
++                            fades: Box::from(&*fades),
++                            offsets: Box::from(&*offsets),
++                            runs: Box::from(runs),
++                            changes,
++                            all_same: all_same_y,
++                        })
++                    });
++                }
++                (&*cells, &*fades, &*offsets, runs, changes, all_same_y)
++            };
+         let horizontal_cell = |axis, index| {
+             let shifted = wrap(f64::from(volume.coordinate(axis, index)) * xz_scale)
+                 + self.table.offsets[axis];
+@@ -743,21 +821,6 @@ impl PerlinNoise {
+         // sixteen gradients' terms once instead of computing them per cell.
+         let tabulate = BATCH && changes >= TABULATE_CHANGES;
+         if BATCH {
+-            // Precompute consecutive equal-cell run lengths once per volume so the inner SIMD
+-            // loop checks `same_run[y] >= N` and cell-boundary snapping in O(1).
+-            let mut run_stack = [0_u16; STACK_Y];
+-            let mut run_heap = Vec::new();
+-            let same_run = scratch_slice(&mut run_stack, &mut run_heap, size_y, 0);
+-            if size_y > 0 {
+-                same_run[size_y - 1] = 1;
+-                for y in (0..size_y - 1).rev() {
+-                    same_run[y] = if cells[y] == cells[y + 1] {
+-                        same_run[y + 1].saturating_add(1)
+-                    } else {
+-                        1
+-                    };
+-                }
+-            }
+             // Precompute Z coordinates and scratch `(x, y)` permutation storage once outside
+             // dispatch so neither SIMD kernel allocates inside its `#[target_feature]` thunk.
+             let mut z_stack = ([0_i32; STACK_X], [0.0_f32; STACK_X], [0.0_f32; STACK_X]);
+@@ -768,12 +831,9 @@ impl PerlinNoise {
+             for z in 0..size_z {
+                 (z_cell[z], z_dz[z], z_fade[z]) = horizontal_cell(2, z);
+             }
+-            let mut xy_stack = [[0_u8; 4]; STACK_XY_PERM];
++            let mut xy_stack = [[0_u8; 4]; STACK_Y];
+             let mut xy_heap = Vec::new();
+-            let xy_all_len = size_x.saturating_mul(size_y);
+-            let hoist_all_x = needed.is_none() && xy_all_len <= STACK_XY_PERM;
+-            let xy_len = if hoist_all_x { xy_all_len } else { size_y };
+-            let xy_perm = scratch_slice(&mut xy_stack, &mut xy_heap, xy_len, [0; 4]);
++            let xy_perm = scratch_slice(&mut xy_stack, &mut xy_heap, size_y, [0; 4]);
+             let ctx = VolumeCtx {
+                 noise: self,
+                 buffer,
+@@ -799,7 +859,7 @@ impl PerlinNoise {
+             if let Some(needed) = needed {
+                 add_volume_masked(isa, ctx, needed);
+             } else {
+-                add_volume_full(isa, ctx, hoist_all_x);
++                add_volume_full(isa, ctx);
+             }
+             return Ok(());
+         }
+@@ -932,8 +992,8 @@ fn fill_xy_perm(
+     }
+ }
+ 
+-/// Populates only the runs of `xy_perm` whose bit range overlaps `needed_ext` (the column's
+-/// union mask extended by `max_win - 1` bits so SIMD windows never read stale rows from prior X).
++/// Fill from the first requested Y in each run, including any extra rows
++/// touched by a SIMD window. The caller tracks reuse within an X cell.
+ #[inline(always)]
+ fn fill_xy_perm_masked(
+     xy_perm: &mut [[u8; 4]],
+@@ -944,23 +1004,16 @@ fn fill_xy_perm_masked(
+     q: i32,
+     needed_ext: u64,
+ ) {
+-    let mut y = 0;
+-    let size_y = xy_perm.len();
+-    while y < size_y {
+-        let run = usize::from(same_run[y]);
+-        let run_mask = if run >= 64 {
+-            u64::MAX
+-        } else {
+-            ((1_u64 << run) - 1) << y
+-        };
+-        if (needed_ext & run_mask) != 0 {
+-            let cell_y = cells[y];
+-            let py = (p.wrapping_add(cell_y) & 255) as usize;
+-            let qy = (q.wrapping_add(cell_y) & 255) as usize;
+-            let row = [perm[py], perm[qy], perm[py + 1], perm[qy + 1]];
+-            xy_perm[y..y + run].fill(row);
+-        }
+-        y += run;
++    let mut remaining = needed_ext;
++    while remaining != 0 {
++        let y = remaining.trailing_zeros() as usize;
++        let end = y + usize::from(same_run[y]);
++        let cell_y = cells[y];
++        let py = (p.wrapping_add(cell_y) & 255) as usize;
++        let qy = (q.wrapping_add(cell_y) & 255) as usize;
++        let row = [perm[py], perm[qy], perm[py + 1], perm[qy + 1]];
++        xy_perm[y..end].fill(row);
++        remaining &= u64::MAX.checked_shl(end as u32).unwrap_or(0);
+     }
+ }
+ 
+@@ -1415,32 +1468,23 @@ impl CellCache {
+ }
+ 
+ horizon_simd::kernel! {
+-    /// Outer-boundary SIMD volume kernel for full volumes (`needed == None`). When `hoist_all_x`
+-    /// is set (`size_x * size_y <= STACK_XY_PERM`, < 4 KiB stack), all X columns' `(x, y)`
+-    /// permutation rows are precomputed once while streaming Z-outer, X-inner sequentially.
+-    fn add_volume_full<'a, S: Simd>(s: S, ctx: VolumeCtx<'a>, hoist_all_x: bool) {
++    /// X is outermost. All Z columns, and adjacent X samples in the same
++    /// lattice cell, can use one column of (x, y) permutation rows.
++    fn add_volume_full<'a, S: Simd>(s: S, ctx: VolumeCtx<'a>) {
+         let v_one = F32::splat(s, 1.0);
+         let v_amp = F32::splat(s, ctx.amplitude);
+         let lut_y_grads = s.prepare_lut16_f32(&Y_GRADS_16);
+         let perm = &ctx.noise.perm;
+         let size_y = ctx.size_y;
+ 
+-        if hoist_all_x {
+-            for x in 0..ctx.size_x {
+-                let slice = &mut ctx.xy_perm[x * size_y..(x + 1) * size_y];
+-                fill_xy_perm(
+-                    slice,
+-                    ctx.cells,
+-                    ctx.same_run,
+-                    perm,
+-                    i32::from(ctx.x_p[x]),
+-                    i32::from(ctx.x_q[x]),
+-                );
+-            }
+-        }
+-
+         let mut index = 0;
++        let mut previous = None;
+         for x in 0..ctx.size_x {
++            let pair = (ctx.x_p[x], ctx.x_q[x]);
++            if previous != Some(pair) {
++                fill_xy_perm(ctx.xy_perm, ctx.cells, ctx.same_run, perm, i32::from(pair.0), i32::from(pair.1));
++                previous = Some(pair);
++            }
+             let dx = ctx.x_dx[x];
+             let fade_x = ctx.x_fade[x];
+             let v_fade_x = F32::splat(s, fade_x);
+@@ -1449,16 +1493,6 @@ horizon_simd::kernel! {
+                 let dz = ctx.z_dz[z];
+                 let fade_z = ctx.z_fade[z];
+                 let v_fade_z = F32::splat(s, fade_z);
+-                if !hoist_all_x {
+-                    fill_xy_perm(
+-                        ctx.xy_perm,
+-                        ctx.cells,
+-                        ctx.same_run,
+-                        perm,
+-                        i32::from(ctx.x_p[x]),
+-                        i32::from(ctx.x_q[x]),
+-                    );
+-                }
+                 let terms = ctx.tabulate.then(|| CornerTerms::new(dx, dz));
+                 let col = ctx.col_ctx(
+                     s,
+@@ -1474,12 +1508,7 @@ horizon_simd::kernel! {
+                     v_fade_z,
+                     terms.as_ref(),
+                 );
+-                let xy_ref: &[[u8; 4]] = if hoist_all_x {
+-                    &ctx.xy_perm[x * size_y..(x + 1) * size_y]
+-                } else {
+-                    ctx.xy_perm
+-                };
+-                col.eval_full_column(&mut ctx.buffer[index..index + size_y], ctx.same_run, xy_ref);
++                col.eval_full_column(&mut ctx.buffer[index..index + size_y], ctx.same_run, ctx.xy_perm);
+                 index += size_y;
+             }
+         }
+@@ -1612,6 +1641,8 @@ horizon_simd::kernel! {
+             (1_u64 << ctx.size_y) - 1
+         };
+         let max_win = S::F32_LANES.max(4);
++        let mut previous = None;
++        let mut populated = 0u64;
+ 
+         for x in 0..ctx.size_x {
+             let mut x_union = 0_u64;
+@@ -1622,23 +1653,32 @@ horizon_simd::kernel! {
+                 continue;
+             }
+             let mut x_union_ext = x_union;
+-            for shift in 1..max_win {
+-                x_union_ext |= x_union.wrapping_shl(shift as u32);
++            // Double the covered span per shift for a 4, 8 or 16 lane window.
++            let mut shift = 1;
++            while shift < max_win {
++                x_union_ext |= x_union_ext << shift;
++                shift *= 2;
+             }
+             x_union_ext &= valid_mask;
+ 
+             let dx = ctx.x_dx[x];
+             let fade_x = ctx.x_fade[x];
+             let v_fade_x = F32::splat(s, fade_x);
+-            fill_xy_perm_masked(
+-                ctx.xy_perm,
+-                ctx.cells,
+-                ctx.same_run,
+-                perm,
+-                i32::from(ctx.x_p[x]),
+-                i32::from(ctx.x_q[x]),
+-                x_union_ext,
+-            );
++            let pair = (ctx.x_p[x], ctx.x_q[x]);
++            if previous != Some(pair) {
++                previous = Some(pair);
++                populated = 0;
++            }
++            let missing = x_union_ext & !populated;
++            if missing != 0 {
++                let (p, q) = (i32::from(pair.0), i32::from(pair.1));
++                if missing == valid_mask {
++                    fill_xy_perm(ctx.xy_perm, ctx.cells, ctx.same_run, perm, p, q);
++                } else {
++                    fill_xy_perm_masked(ctx.xy_perm, ctx.cells, ctx.same_run, perm, p, q, missing);
++                }
++                populated |= missing;
++            }
+ 
+             for z in 0..ctx.size_z {
+                 let mut rem = needed[z + x * ctx.size_z] & valid_mask;
+@@ -2251,10 +2291,6 @@ horizon_simd::kernel! {
+ /// Y columns up to this height keep their per-Y samples on the stack (covers
+ /// full 384-block Overworld columns as well as 96-quart climate and ore volumes).
+ const STACK_Y: usize = 385;
+-/// Stack capacity for precomputed `(x, y)` permutation rows (`1024 × 4 B = 4 KiB`), hoisting all
+-/// X columns simultaneously for standard chunks (`5 × 49 = 245`, `5 × 97 = 485`) while keeping
+-/// streaming Z-outer memory order.
+-const STACK_XY_PERM: usize = 1024;
+ /// X and Z axes up to this width keep their per-coordinate samples on the stack.
+ const STACK_X: usize = 32;
+ /// Y cell changes per column from which [`CornerTerms`] are tabulated: building the
+diff --git a/crates/horizon-core/src/noise/perlin/tests.rs b/crates/horizon-core/src/noise/perlin/tests.rs
+index f4663ab3..3461ac1b 100644
+--- a/crates/horizon-core/src/noise/perlin/tests.rs
++++ b/crates/horizon-core/src/noise/perlin/tests.rs
+@@ -1,6 +1,43 @@
+ use super::*;
+ use crate::random::LegacyRandom;
+ 
++#[test]
++fn adjacent_volumes_and_changed_vertical_grids_match_reference() {
++    let noise = PerlinNoise::new(&mut LegacyRandom::new(319));
++    for (x, y, step, scale, fudge) in [
++        (0, -64, 8, 0.015625, None),
++        (16, -64, 8, 0.015625, None),
++        (16, -63, 8, 0.015625, None),
++        (16, -64, 4, 0.015625, None),
++        (16, -64, 8, -0.015625, None),
++        (16, -64, 8, 0.015625, Some(0.125)),
++        (-32, -64, 8, 0.015625, None),
++    ] {
++        let volume = DensityVolume::new([5, 49, 5], [x, y, 0], [4, step, 4]).unwrap();
++        let mut expected = vec![0.0; volume.size()];
++        let mut actual = expected.clone();
++        crate::noise::reference::ref_add_to_volume(
++            noise.table(),
++            &mut expected,
++            volume,
++            0.125,
++            scale,
++            0.5,
++            fudge,
++        )
++        .unwrap();
++        noise
++            .add_volume::<true>(&mut actual, volume, 0.125, scale, 0.5, fudge, None)
++            .unwrap();
++        assert!(
++            actual
++                .iter()
++                .zip(expected)
++                .all(|(a, b)| a.to_bits() == b.to_bits())
++        );
++    }
++}
++
+ /// The batched and unbatched volume loops, with and without a mask of needed Ys,
+ /// compared bit-for-bit against `main`'s verbatim reference implementation.
+ #[test]
 diff --git a/crates/horizon-game/Cargo.toml b/crates/horizon-game/Cargo.toml
 index e0af475e..a9271921 100644
 --- a/crates/horizon-game/Cargo.toml
@@ -1683,6 +2136,25 @@ index c5ffa076..d7c84ae3 100644
            "path": "",
            "resources": "",
            "restart_on_crash": true
+diff --git a/crates/horizon-world/src/heightmap.rs b/crates/horizon-world/src/heightmap.rs
+index 8d09d32a..6852d179 100644
+--- a/crates/horizon-world/src/heightmap.rs
++++ b/crates/horizon-world/src/heightmap.rs
+@@ -181,6 +181,14 @@ impl Heightmap {
+         Ok((self.data.get(Self::index(x, z))? as i32).wrapping_add(self.min_y))
+     }
+ 
++    /// Maximum of the 256 first-available heights. Unpack consecutive words
++    /// together instead of computing a packed slot for each column.
++    pub(crate) fn max_first_available(&self) -> i32 {
++        let mut heights = [0; 256];
++        self.data.unpack_into(&mut heights);
++        self.min_y + heights.into_iter().max().unwrap() as i32
++    }
++
+     /// Whether any column of the local square `x0..=x1` by `z0..=z1` (each
+     /// within 0..16) has its first available y at or above `y`.
+     pub fn any_first_available_at_least(
 diff --git a/crates/horizon-world/src/region.rs b/crates/horizon-world/src/region.rs
 index e7227042..e33bbfea 100644
 --- a/crates/horizon-world/src/region.rs
@@ -1739,6 +2211,702 @@ index e7227042..e33bbfea 100644
          // Hard-link publication fails atomically if another writer won the name.
          fs::hard_link(&self.temporary, &self.destination)?;
          self.committed = true;
+diff --git a/crates/horizon-world/src/worldgen/aquifer/noise_based.rs b/crates/horizon-world/src/worldgen/aquifer/noise_based.rs
+index b7516091..014dfd9d 100644
+--- a/crates/horizon-world/src/worldgen/aquifer/noise_based.rs
++++ b/crates/horizon-world/src/worldgen/aquifer/noise_based.rs
+@@ -140,7 +140,6 @@ struct Cells {
+ struct FluidBand {
+     grid: [i32; 3],
+     uniform: Option<FluidStatus>,
+-    highest: i32,
+     /// Every block of the band from here up that isn't rock is air.
+     air_from: i32,
+ }
+@@ -192,10 +191,29 @@ pub struct NoiseBasedAquifer<P, F, B> {
+     /// Only complete, successfully loaded neighborhoods enter this cache.
+     bands: Vec<Option<([i32; 3], Cells)>>,
+     fluid_bands: Vec<Option<FluidBand>>,
++    /// First row without global lava when the terrain shortcuts are active.
++    non_lava_from: i32,
+     skip_above_y: i32,
+     schedule: bool,
+     dispatch: horizon_simd::closest::ClosestDispatch,
+ }
++impl<F: PositionalRandom, B: AquiferBlockStates> NoiseBasedAquifer<super::GlobalFluidPicker, F, B> {
++    /// Only chunk fill and carving can ignore pending updates for air.
++    /// Standalone queries and custom density callbacks retain lazy sampling.
++    pub(in crate::worldgen) fn for_terrain(mut self) -> Self {
++        if crate::worldgen::mod_density_functions::mod_density_function_types().is_empty()
++            && self.blocks.is_lava(self.picker.lava)
++        {
++            self.non_lava_from = if self.blocks.is_lava(self.picker.default_fluid) {
++                self.picker.sea_level
++            } else {
++                self.picker.lava_below_y
++            };
++            self.fluid_bands = vec![None; 128];
++        }
++        self
++    }
++}
+ impl<P: FluidPicker, F: PositionalRandom, B: AquiferBlockStates> NoiseBasedAquifer<P, F, B> {
+     /// The positional factory is the caller's aquifer factory, not the world's
+     /// unmodified factory. Every sampler uses the caller's shared context.
+@@ -293,6 +311,7 @@ impl<P: FluidPicker, F: PositionalRandom, B: AquiferBlockStates> NoiseBasedAquif
+                 horizontal: [0; 12],
+             },
+             fluid_bands: Vec::new(),
++            non_lava_from: i32::MAX,
+             skip_above_y: 0,
+             schedule: false,
+             dispatch: horizon_simd::closest::ClosestDispatch::detect(),
+@@ -358,6 +377,25 @@ impl<P: FluidPicker, F: PositionalRandom, B: AquiferBlockStates> NoiseBasedAquif
+         let band = (*self.fluid_bands.get(band_slot(grid))?)?;
+         (band.grid == grid && y >= band.air_from).then(|| [band.air_from, band_rows(grid)[1]])
+     }
++    pub(in crate::worldgen) fn fluid_top(&self, at: [i32; 3]) -> Option<i32> {
++        let y = at[1];
++        if self.fluid_bands.is_empty() || self.schedule || y > self.skip_above_y {
++            return None;
++        }
++        if y < self.non_lava_from {
++            return Some((self.non_lava_from - 1).min(self.skip_above_y));
++        }
++        // Keep the first row over lava on the normal path. Its update
++        // may depend on the exact distances even for a uniform band.
++        if y == self.non_lava_from {
++            return None;
++        }
++        let grid = band_grid(at);
++        let band = self.fluid_bands[band_slot(grid)]?;
++        let level = band.uniform?.level;
++        (band.grid == grid && y < level)
++            .then(|| (level - 1).min(band_rows(grid)[1]).min(self.skip_above_y))
++    }
+     /// The y above which a non-positive density is the global fluid's air. The
+     /// vanilla fluid rules depend only on y; a picker that varies with x/z keeps
+     /// the per-block call by answering `None`.
+@@ -654,12 +692,15 @@ impl<P: FluidPicker, F: PositionalRandom, B: AquiferBlockStates> NoiseBasedAquif
+         let [x, y, z] = self.points[index];
+         // The cell is drawn within its grid square, so the location tells which one.
+         let grid = [x >> 4, y.div_euclid(12), z >> 4];
+-        let shared = self.shared_surfaces.clone();
+-        let status = match shared.as_ref().and_then(|shared| shared.fluid(grid)) {
++        let status = match self
++            .shared_surfaces
++            .as_ref()
++            .and_then(|shared| shared.fluid(grid))
++        {
+             Some(status) => status,
+             None => {
+                 let status = self.compute_fluid(context, [x, y, z])?;
+-                if let Some(shared) = shared {
++                if let Some(shared) = &self.shared_surfaces {
+                     shared.insert_fluid(grid, status);
+                 }
+                 status
+@@ -844,10 +885,7 @@ impl<P: FluidPicker, F: PositionalRandom, B: AquiferBlockStates> NoiseBasedAquif
+                     band
+                 }
+             };
+-            // Five blocks above the higher level, pressure's edge is at
+-            // most -5.5, so q < -2 and the barrier cannot contribute.
+-            // Both terrain consumers ignore the update flag for air.
+-            if y.saturating_sub(5) >= band.highest {
++            if y >= band.air_from {
+                 self.schedule = false;
+                 return Ok(Some(self.blocks.air()));
+             }
+@@ -871,15 +909,6 @@ impl<P: FluidPicker, F: PositionalRandom, B: AquiferBlockStates> NoiseBasedAquif
+         self.resolve(context, [x, y, z], density, distances, indices)
+     }
+ 
+-    /// Only chunk fill and carving can ignore pending updates for air.
+-    /// Standalone queries and custom density callbacks retain lazy sampling.
+-    pub(in crate::worldgen) fn for_terrain(mut self) -> Self {
+-        if crate::worldgen::mod_density_functions::mod_density_function_types().is_empty() {
+-            self.fluid_bands = vec![None; 128];
+-        }
+-        self
+-    }
+-
+     #[inline(never)]
+     fn fluid_band(&mut self, context: &mut SamplerContext, grid: [i32; 3]) -> FluidBand {
+         let mut highest = i32::MIN;
+@@ -892,7 +921,6 @@ impl<P: FluidPicker, F: PositionalRandom, B: AquiferBlockStates> NoiseBasedAquif
+                 return FluidBand {
+                     grid,
+                     uniform: None,
+-                    highest: i32::MAX,
+                     air_from: i32::MAX,
+                 };
+             };
+@@ -900,7 +928,6 @@ impl<P: FluidPicker, F: PositionalRandom, B: AquiferBlockStates> NoiseBasedAquif
+                 return FluidBand {
+                     grid,
+                     uniform: None,
+-                    highest: i32::MAX,
+                     air_from: i32::MAX,
+                 };
+             }
+@@ -911,26 +938,25 @@ impl<P: FluidPicker, F: PositionalRandom, B: AquiferBlockStates> NoiseBasedAquif
+                 uniform = None;
+             }
+         }
+-        let [low, high] = band_rows(grid);
+-        let air = |y: i32| {
+-            // The global fluid, as `compute_substance` asks it before the band.
+-            let global = (self.picker)
+-                .compute([grid[0].wrapping_shl(4), y, grid[2].wrapping_shl(4)])
+-                .at(y, self.blocks.air());
+-            if y > self.skip_above_y {
+-                return self.blocks.is_air(global);
+-            }
+-            !self.blocks.is_lava(global)
+-                && (y.saturating_sub(5) >= highest
+-                    || uniform
+-                        .is_some_and(|fluid| fluid.at(y, self.blocks.air()) == self.blocks.air()))
++        // The global skip height is the last row of a band. We only reach
++        // this code below it, where global lava overrides the local fluid.
++        // Uniform fluids have no pressure. For mixed levels five blocks
++        // above the highest, the edge is at most -5.5 and q < -2.
++        let start = match uniform {
++            Some(fluid) if fluid.state == self.blocks.air() => i32::MIN,
++            Some(fluid) => fluid.level,
++            None => highest + 5,
+         };
+-        let air_from = (low..=high).rev().take_while(|&y| air(y)).last();
++        let [low, high] = band_rows(grid);
++        let air_from = low.max(start).max(self.non_lava_from);
+         FluidBand {
+             grid,
+             uniform,
+-            highest,
+-            air_from: air_from.unwrap_or(i32::MAX),
++            air_from: if high <= self.skip_above_y && air_from <= high {
++                air_from
++            } else {
++                i32::MAX
++            },
+         }
+     }
+ 
+diff --git a/crates/horizon-world/src/worldgen/aquifer/noise_based_tests.rs b/crates/horizon-world/src/worldgen/aquifer/noise_based_tests.rs
+index dc4eb091..fd642ba6 100644
+--- a/crates/horizon-world/src/worldgen/aquifer/noise_based_tests.rs
++++ b/crates/horizon-world/src/worldgen/aquifer/noise_based_tests.rs
+@@ -5,6 +5,67 @@ use super::{
+ use crate::worldgen::aquifer::GlobalFluidPicker;
+ use horizon_core::random::LegacyPositionalRandom;
+ 
++#[test]
++fn terrain_runs_match_individual_fluid_and_pressure_queries() {
++    let registry = registry(&STATES);
++    let air = registry.default_state("minecraft:air").unwrap();
++    let water = registry.default_state("minecraft:water").unwrap();
++    let lava = registry.default_state("minecraft:lava").unwrap();
++    for (level, fluid) in [(63, water), (-57, water), (7, lava), (63, air)] {
++        let make = || {
++            NoiseBasedAquifer::new(
++                samplers(),
++                GlobalFluidPicker::new(level, fluid, lava, air),
++                LegacyPositionalRandom::new(7),
++                RegistryAquiferBlockStates::new(&registry).unwrap(),
++                DensityVolume::new([16, 384, 16], [0, -64, 0], [1; 3]).unwrap(),
++                &mut SamplerContext::cached(),
++            )
++            .unwrap()
++        };
++        let mut context = SamplerContext::cached();
++        let mut terrain = make().for_terrain();
++        let mut reference = make();
++        let mut checked = 0;
++        let mut fluids = 0;
++        for x in [0, 5, 15] {
++            for y in (-64..128).rev() {
++                let at = [x, y, 8];
++                let state = terrain.compute_substance(&mut context, at, 0.0).unwrap();
++                if state == Some(air)
++                    && let Some([bottom, top]) = terrain.air_rows(at)
++                {
++                    for row in bottom..=top {
++                        assert_eq!(
++                            reference
++                                .compute_substance(&mut context, [x, row, 8], 0.0)
++                                .unwrap(),
++                            Some(air)
++                        );
++                        checked += 1;
++                    }
++                } else if state.is_some()
++                    && state != Some(air)
++                    && let Some(top) = terrain.fluid_top(at)
++                {
++                    for row in y..=top {
++                        assert_eq!(
++                            reference
++                                .compute_substance(&mut context, [x, row, 8], 0.0)
++                                .unwrap(),
++                            state
++                        );
++                        assert!(!reference.should_schedule_fluid_update());
++                        fluids += 1;
++                    }
++                }
++            }
++        }
++        assert!(checked > 0);
++        assert!(fluids > 0);
++    }
++}
++
+ #[test]
+ fn closest_tie_breaking_and_overflow_matches_vanilla_across_all_isas() {
+     fn vanilla_closest(cells: &Cells, y: i32) -> ([i32; 4], [usize; 4]) {
+diff --git a/crates/horizon-world/src/worldgen/generator_decoration.rs b/crates/horizon-world/src/worldgen/generator_decoration.rs
+index 121e11e3..7d89a36d 100644
+--- a/crates/horizon-world/src/worldgen/generator_decoration.rs
++++ b/crates/horizon-world/src/worldgen/generator_decoration.rs
+@@ -712,13 +712,7 @@ impl World<'_> {
+                 .chunk(cx, cz)
+                 .ok()?
+                 .heightmap(HeightmapType::OceanFloorWg)?;
+-            let mut bound = i32::MIN;
+-            for x in 0..16 {
+-                for z in 0..16 {
+-                    bound = bound.max(map.first_available(x, z).ok()?);
+-                }
+-            }
+-            self.floor_bounds[slot] = Some(bound);
++            self.floor_bounds[slot] = Some(map.max_first_available());
+         }
+         self.floor_bounds[slot]
+     }
+@@ -1875,6 +1869,16 @@ impl PlacementContext for World<'_> {
+         if size < 0 || x1 < x0 || z1 < z0 {
+             return Ok(None);
+         }
++        // Most underground veins qualify on the very first height query.
++        // This is also the first column the fallback would read, so no
++        // other heightmaps need to be present or primed in this case.
++        if size > 0
++            && let Ok(chunk) = self.region.chunk(x0 >> 4, z0 >> 4)
++            && let Some(map) = chunk.heightmap(kind)
++            && map.first_available(x0 & 15, z0 & 15).is_ok_and(|h| h >= y)
++        {
++            return Ok(Some(true));
++        }
+         // Most ore attempts in To The Max's tall range sit above every
+         // column: answered from the chunks' bounds without reading columns.
+         if kind == HeightmapType::OceanFloorWg {
+diff --git a/crates/horizon-world/src/worldgen/material_stage.rs b/crates/horizon-world/src/worldgen/material_stage.rs
+index a120de2a..db19811b 100644
+--- a/crates/horizon-world/src/worldgen/material_stage.rs
++++ b/crates/horizon-world/src/worldgen/material_stage.rs
+@@ -1089,29 +1089,50 @@ where
+                     let mut i = 0usize;
+                     while i < filled {
+                         // A run of rock is most of a column: one step for all of it.
+-                        let rock = leading_rock(&values[i..]);
+-                        if rock > 0 {
++                        if values[i] > 0.0 {
++                            let rock = leading_rock(&values[i..]);
+                             cells[i..i + rock].fill(NoiseCellView::Solid);
+                             aquifer.note_skipped();
+                             i += rock;
+                             continue;
+                         }
+                         let y = by0.wrapping_add(i as i32);
++                        let at = [bx, y, bz];
+                         cells[i] = if air_above.is_some_and(|limit| y > limit) || y <= open[1] {
+                             aquifer.note_skipped();
+                             NoiseCellView::Air
+                         } else {
+                             match aquifer.compute_substance(
+                                 worker.sampler_context_mut(),
+-                                [bx, y, bz],
++                                at,
+                                 f64::from(values[i]),
+                             )? {
+                                 None => NoiseCellView::Solid,
+                                 Some(state) if state == air => {
+-                                    open = air_rows(aquifer, [bx, y, bz]);
++                                    open = air_rows(aquifer, at);
+                                     NoiseCellView::Air
+                                 }
+                                 Some(state) => {
++                                    if let Some(top) = aquifer.fluid_top(at)
++                                        && top > y
++                                    {
++                                        // A guaranteed fluid run still has rock wherever the
++                                        // density is positive. No row in it schedules an update.
++                                        let len =
++                                            (top.abs_diff(y) as usize).min(filled - i - 1) + 1;
++                                        fluid_updates[i..i + len].fill(false);
++                                        for (cell, &density) in
++                                            cells[i..i + len].iter_mut().zip(&values[i..i + len])
++                                        {
++                                            *cell = if density > 0.0 {
++                                                NoiseCellView::Solid
++                                            } else {
++                                                NoiseCellView::Fluid(state)
++                                            };
++                                        }
++                                        i += len;
++                                        continue;
++                                    }
+                                     fluid_updates[i] = aquifer.should_schedule_fluid_update();
+                                     NoiseCellView::Fluid(state)
+                                 }
+diff --git a/crates/horizon-world/src/worldgen/ore_feature.rs b/crates/horizon-world/src/worldgen/ore_feature.rs
+index dba5ec82..77c08da5 100644
+--- a/crates/horizon-world/src/worldgen/ore_feature.rs
++++ b/crates/horizon-world/src/worldgen/ore_feature.rs
+@@ -13,7 +13,7 @@ use crate::heightmap::HeightmapType;
+ use crate::registry::BlockStateId;
+ use horizon_core::{
+     geometry::Direction,
+-    jmath::{ceil_i32, floor_i32, floor_i32_in_range, floor_i64},
++    jmath::{ceil_i32, floor_i32, floor_i32_in_range},
+     random::{LegacyRandom, RandomSource},
+ };
+ 
+@@ -118,6 +118,9 @@ impl ScatteredOreFeature {
+ pub struct OreFeature {
+     targets: BlockReplacements,
+     size: i32,
++    /// Interpolation fraction and radius factor for each sphere, shared by
++    /// all attempts at this size. The random part is still drawn per attempt.
++    steps: std::sync::Arc<[(f64, f64)]>,
+     discard: f32,
+     air: [BlockStateId; 3],
+     /// When no target rule draws from the random source (and there are at
+@@ -162,6 +165,14 @@ impl OreFeature {
+         let mut ore = Self {
+             targets,
+             size,
++            steps: (0..size)
++                .map(|i| {
++                    let t = i as f32 / size as f32;
++                    let sine =
++                        horizon_core::geometry::trig::sin(f64::from(std::f32::consts::PI * t));
++                    (f64::from(t), f64::from(sine + 1.0))
++                })
++                .collect(),
+             discard,
+             air: bindings.air,
+             heights,
+@@ -171,7 +182,10 @@ impl OreFeature {
+         let random = &mut LegacyRandom::new(0);
+         ore.by_state = ore.discard <= 0.0
+             && ore.heights.as_ref().is_some_and(Vec::is_empty)
+-            && (ore.air.iter()).all(|&air| ore.matching(air, [0; 3], random) == 0)
++            && ore
++                .air
++                .iter()
++                .all(|&air| ore.first_match(air, [0; 3], random) == ore.targets.len())
+             && ore.targets.iter().all(|(_, to)| !ore.air.contains(to));
+         Ok(ore)
+     }
+@@ -265,15 +279,12 @@ impl OreFeature {
+         let mut data_stack = [[0f64; 4]; 64];
+         let data = &mut data_stack[..size];
+         let mut max_radius = 0.0f64;
+-        for (i, entry) in data.iter_mut().enumerate() {
+-            let step = i as f32 / self.size as f32;
+-            let step64 = f64::from(step);
++        for (entry, &(step64, radius_factor)) in data.iter_mut().zip(self.steps.iter()) {
+             let xx = x0 + step64 * (x1 - x0);
+             let yy = y0 + step64 * (y1 - y0);
+             let zz = z0 + step64 * (z1 - z0);
+             let ss = random.next_double() * f64::from(self.size) / 16.0;
+-            let sine = horizon_core::geometry::trig::sin(f64::from(std::f32::consts::PI * step));
+-            let r = (f64::from(sine + 1.0) * ss + 1.0) / 2.0;
++            let r = (radius_factor * ss + 1.0) / 2.0;
+             if r > max_radius {
+                 max_radius = r;
+             }
+@@ -349,11 +360,11 @@ impl OreFeature {
+         let mut placed = 0;
+         let mut matches = TargetMemo::default();
+         if self.by_state
+-            && let Some((low, rows, height)) = marked_rows(tested, size_xz)
++            && let Some((low, rows, height)) = marked_rows(tested, size_xz, overall)
+         {
+             let mut choose = |state| {
+-                let matched = matches.get(state, 0, || self.matching(state, [0; 3], random));
+-                let (_, target) = self.targets.get(matched.trailing_zeros() as usize)?;
++                let matched = matches.get(state, 0, || self.first_match(state, [0; 3], random));
++                let (_, target) = self.targets.get(matched)?;
+                 Some(*target)
+             };
+             if let Some(replaced) = world
+@@ -398,8 +409,7 @@ impl OreFeature {
+                     for run in states.chunk_by(|a, b| a == b) {
+                         let (p, len, state) = ([x, y, z], run.len() as i32, run[0]);
+                         y += len;
+-                        let matched = matches.get(state, 0, || self.matching(state, p, random));
+-                        let first = matched.trailing_zeros() as usize;
++                        let first = matches.get(state, 0, || self.first_match(state, p, random));
+                         if let Some((_, target)) = self.targets.get(first) {
+                             world
+                                 .set_section_run(p, len, state, *target)
+@@ -434,18 +444,11 @@ impl OreFeature {
+                                 heights.iter().enumerate().fold(0u64, |m, (i, &(lo, hi))| {
+                                     m | u64::from(lo <= p[1] && p[1] <= hi) << i
+                                 });
+-                            matches.get(state, ranges, || self.matching(state, p, random))
++                            matches.get(state, ranges, || self.first_match(state, p, random))
+                         }
+-                        None => u32::MAX,
++                        None => self.first_match(state, p, random),
+                     };
+-                    for (i, (rule, target)) in self.targets.iter().enumerate() {
+-                        if self.heights.is_some() {
+-                            if matched >> i & 1 == 0 {
+-                                continue;
+-                            }
+-                        } else if !rule.test(state, p, random) {
+-                            continue;
+-                        }
++                    if let Some((_, target)) = self.targets.get(matched) {
+                         if skip_air_check(random, self.discard) {
+                             world
+                                 .set_section_block(p, *target)
+@@ -472,39 +475,53 @@ impl OreFeature {
+                                 placed += 1;
+                             }
+                         }
+-                        break;
+                     }
+                 }
+             }
+         }
+         Ok(placed > 0)
+     }
+-    /// The targets whose rule matches, one bit each.
+-    fn matching(
++    /// Only the first matching rule is used, even if air exposure prevents
++    /// placement. Random rules take this path without using the memo.
++    fn first_match(
+         &self,
+         state: BlockStateId,
+         position: [i32; 3],
+         random: &mut impl RandomSource,
+-    ) -> u32 {
++    ) -> usize {
+         self.targets
+             .iter()
+-            .enumerate()
+-            .fold(0u32, |m, (i, (rule, _))| {
+-                m | u32::from(rule.test(state, position, random)) << i
+-            })
++            .position(|(rule, _)| rule.test(state, position, random))
++            .unwrap_or(self.targets.len())
+     }
+ }
+ /// The cells of `tested`, `size_xz` columns a side: the lowest Y, a row of X bits per Y from
+ /// there and Z, and how many Y they span. None when there are none or they don't fit.
+-fn marked_rows(tested: &[(i32, i32)], size_xz: i32) -> Option<(i32, [[u32; 32]; 16], usize)> {
+-    let low = tested.iter().map(|&(lo, _)| lo).min()?;
+-    let high = tested.iter().map(|&(_, hi)| hi).max()?;
+-    if low > high || high.wrapping_sub(low) as u32 >= 16 || size_xz > 32 {
++fn marked_rows(
++    tested: &[(i32, i32)],
++    size_xz: i32,
++    [x0, x1, z0, z1]: [i32; 4],
++) -> Option<(i32, [[u32; 32]; 16], usize)> {
++    if size_xz > 32 || x1 < x0 || z1 < z0 {
++        return None;
++    }
++    // The placement box includes room for the largest possible radius.
++    // Only the surviving spheres' footprint can contain marked columns.
++    let width = size_xz as usize;
++    let active = &tested[x0 as usize * width..(x1 as usize + 1) * width];
++    let mut low = i32::MAX;
++    let mut high = i32::MIN;
++    for &(lo, hi) in active {
++        low = low.min(lo);
++        high = high.max(hi);
++    }
++    if low > high || high.wrapping_sub(low) as u32 >= 16 {
+         return None;
+     }
+     let mut rows = [[0u32; 32]; 16];
+-    for (x, column) in tested.chunks_exact(size_xz as usize).enumerate() {
+-        for (z, &(lo, hi)) in column.iter().enumerate() {
++    for (x, column) in (x0..=x1).zip(active.chunks_exact(width)) {
++        for z in z0 as usize..=z1 as usize {
++            let (lo, hi) = column[z];
+             if lo <= hi {
+                 for layer in &mut rows[(lo - low) as usize..=(hi - low) as usize] {
+                     layer[z] |= 1 << x;
+@@ -593,40 +610,40 @@ fn sphere_box(
+     x_bound: i32,
+     z_bound: i32,
+ ) -> Option<(i32, i32, i32, i32)> {
+-    let x_lo = floor_i32(cx - r).max(x_start);
+-    let z_lo = floor_i32(cz - r).max(z_start);
+-    if x_lo > x_bound || z_lo > z_bound {
+-        return None;
+-    }
+-    let clamp = |value: f64, min: i32, max: i32| -> i32 {
+-        let value = floor_i64(value);
+-        if value < min as i64 {
+-            min
+-        } else if value > max as i64 {
+-            max
++    // Both endpoints are clamped to i32 bounds. Inside the world border
++    // the four floors also fit before clamping.
++    let near = cx.abs() + cz.abs() + r < 1.0e9;
++    let floor = |v| {
++        if near {
++            floor_i32_in_range(v)
+         } else {
+-            value as i32
++            floor_i32(v)
+         }
+     };
++    let x_lo = floor(cx - r).max(x_start);
++    let z_lo = floor(cz - r).max(z_start);
++    if x_lo > x_bound || z_lo > z_bound {
++        return None;
++    }
+     Some((
+         x_lo,
+-        clamp(cx + r, x_lo, x_bound),
++        floor(cx + r).clamp(x_lo, x_bound),
+         z_lo,
+-        clamp(cz + r, z_lo, z_bound),
++        floor(cz + r).clamp(z_lo, z_bound),
+     ))
+ }
+ 
+-/// Recent (state, Y ranges) -> matching targets of a pure-rule ore.
++/// Recent (state, Y ranges) -> first matching target of a pure-rule ore.
+ #[derive(Default)]
+ struct TargetMemo {
+-    entries: [(u32, u64, u32); 8],
++    entries: [(u32, u64, usize); 8],
+     len: usize,
+     next: usize,
+     /// The last answered (state, ranges): a Z run asks for it again per cell.
+-    last: Option<(u32, u64, u32)>,
++    last: Option<(u32, u64, usize)>,
+ }
+ impl TargetMemo {
+-    fn get(&mut self, state: BlockStateId, ranges: u64, compute: impl FnOnce() -> u32) -> u32 {
++    fn get(&mut self, state: BlockStateId, ranges: u64, compute: impl FnOnce() -> usize) -> usize {
+         let key = (state.0, ranges);
+         if let Some((s, r, v)) = self.last
+             && (s, r) == key
+diff --git a/crates/horizon-world/src/worldgen/placement.rs b/crates/horizon-world/src/worldgen/placement.rs
+index ef72a3e6..64cdd3af 100644
+--- a/crates/horizon-world/src/worldgen/placement.rs
++++ b/crates/horizon-world/src/worldgen/placement.rs
+@@ -15,6 +15,16 @@ use serde_json::value::RawValue;
+ mod context;
+ pub use context::{LayerBlock, PlacementContext, PlacementQueryError};
+ 
++#[inline]
++fn in_square(
++    random: &mut impl RandomSource,
++    [x, y, z]: [i32; 3],
++) -> Result<[i32; 3], InvalidBound> {
++    let x = x.wrapping_add(random.next_int_bound(16)?);
++    let z = z.wrapping_add(random.next_int_bound(16)?);
++    Ok([x, y, z])
++}
++
+ #[derive(Clone, Debug)]
+ pub enum PlacementModifier {
+     Biome,
+@@ -468,9 +478,8 @@ impl PlacementModifier {
+                 }
+             }
+             Self::InSquare => {
+-                let x = x.wrapping_add(random.next_int_bound(16)?);
+-                let z = z.wrapping_add(random.next_int_bound(16)?);
+-                emit(random, [x, y, z]).map_err(PlacementError::Output)?;
++                let p = in_square(random, position)?;
++                emit(random, p).map_err(PlacementError::Output)?;
+             }
+             Self::Offset(offsets) => {
+                 let x = x.wrapping_add(offsets[0].sample(random)?);
+diff --git a/crates/horizon-world/src/worldgen/placement/chain.rs b/crates/horizon-world/src/worldgen/placement/chain.rs
+index 4f694f1b..4a3a5bca 100644
+--- a/crates/horizon-world/src/worldgen/placement/chain.rs
++++ b/crates/horizon-world/src/worldgen/placement/chain.rs
+@@ -302,6 +302,42 @@ impl FeaturePlacer {
+         let mut any = false;
+         let mut only = None;
+         while let Some((position, index)) = only.take().or_else(|| self.pending.pop()) {
++            // The common ore tail emits exactly one position at each step
++            // until the final biome test. Keep that position in registers.
++            // Close to a work limit, take the ordinary path so a partial
++            // failure retains precisely the same pending positions.
++            if let Some(root) = top
++                && remaining.get() >= 4
++                && self.modified.is_empty()
++                && let Some(
++                    [
++                        PlacementModifier::InSquare,
++                        PlacementModifier::HeightRange(height),
++                        PlacementModifier::Biome,
++                    ],
++                ) = modifiers.get(index..)
++            {
++                let mut p =
++                    super::in_square(random, position).map_err(FeaturePlacementError::Random)?;
++                p[1] = height
++                    .sample(random, context.generation())
++                    .map_err(FeaturePlacementError::Random)?;
++                remaining.set(remaining.get() - 3);
++                if context
++                    .biome_allows_feature(p, root)
++                    .map_err(FeaturePlacementError::World)?
++                {
++                    remaining.set(remaining.get() - 1);
++                    match feature(context, random, p) {
++                        Ok(placed) => any |= placed,
++                        Err(e) => {
++                            self.modified.push(p);
++                            return Err(FeaturePlacementError::Feature(e));
++                        }
++                    }
++                }
++                continue;
++            }
+             if remaining.get() == 0 {
+                 return Err(FeaturePlacementError::WorkLimit);
+             }
+diff --git a/crates/horizon-world/src/worldgen/terrain.rs b/crates/horizon-world/src/worldgen/terrain.rs
+index 12891df1..8fdbfc6b 100644
+--- a/crates/horizon-world/src/worldgen/terrain.rs
++++ b/crates/horizon-world/src/worldgen/terrain.rs
+@@ -77,6 +77,11 @@ pub trait TerrainAquifer {
+     fn air_rows(&self, _position: [i32; 3]) -> Option<[i32; 2]> {
+         None
+     }
++    /// Inclusive end of a run of the fluid just returned. Only applies to
++    /// non-rock rows with no pending fluid updates.
++    fn fluid_top(&self, _position: [i32; 3]) -> Option<i32> {
++        None
++    }
+     /// The fill decided this block without the aquifer (positive density or air
+     /// above its skip height). Both old paths cleared the pending fluid update.
+     fn note_skipped(&mut self) {}
+@@ -117,6 +122,9 @@ impl<P: FluidPicker, F: PositionalRandom, B: AquiferBlockStates> TerrainAquifer
+     fn air_rows(&self, position: [i32; 3]) -> Option<[i32; 2]> {
+         NoiseBasedAquifer::air_rows(self, position)
+     }
++    fn fluid_top(&self, position: [i32; 3]) -> Option<i32> {
++        NoiseBasedAquifer::fluid_top(self, position)
++    }
+     fn note_skipped(&mut self) {
+         NoiseBasedAquifer::note_skipped(self);
+     }
 diff --git a/docs/api/server-reference.md b/docs/api/server-reference.md
 index 574cd1da..13dd79e0 100644
 --- a/docs/api/server-reference.md
