@@ -7,9 +7,62 @@ patch and executes every existing test and release check on both architectures.
 Only a successful push to main can populate the cache. A miss takes the full build path.
 Scheduled upstream checks use their own disposable target and bypass the cache.
 
-## Parallel builds on December 31
+## PR builds on December 31
 
-The required x64 check now runs the engine, utilities and tests concurrently.
+The PR workflow uses [a Cargo profile override](../tools/ci/pr-profile.toml)
+for the two release builds that feed the compatibility and packaging checks.
+The server, simulation, executable entry points and plugin SDK use optimization
+level 1. The large client libraries, mod host and Wasm bindings use level 0.
+External dependencies default to level 0. Package-specific overrides still
+apply. LTO is off and the PR archive uses fast gzip compression. Use a main
+or release build for deployment and performance measurements.
+
+The release features, assertions and test commands are unchanged. The client
+tests run alongside the other tests in a separate Cargo target directory.
+All workers must succeed before staging. A deliberately failing client test
+in a disposable workspace stopped the build, removed the temporary checkout
+and left the distribution directory empty.
+
+The following comparisons use first attempts on the same pinned Horizon
+revision. Branch pushes temporarily exercised the PR settings. Feedback
+includes queueing through job completion. Full CI ends when the last of
+`build`, `build-arm` and `packaging` finishes.
+
+| Run | Required build | Full CI | Runner minutes | Estimated USD |
+| --- | ---: | ---: | ---: | ---: |
+| [Previous cold](https://github.com/SideriteMC/Siderite/actions/runs/52867105116) | 8m02s | 14m03s | 22.13 | $1.080 |
+| [Previous warm](https://github.com/SideriteMC/Siderite/actions/runs/52869154271) | 7m17s | 13m04s | 20.43 | $1.040 |
+| [Cold with compiler timings](https://github.com/SideriteMC/Siderite/actions/runs/52875736516) | 4m31s | 6m35s | 11.18 | $0.608 |
+| [PR cold](https://github.com/SideriteMC/Siderite/actions/runs/52876747470) | 4m26s | 6m50s | 11.38 | $0.608 |
+| [PR warm](https://github.com/SideriteMC/Siderite/actions/runs/52876450182) | 3m44s | 6m10s | 9.98 | $0.504 |
+
+The warm run saved 3m33s for the required check and 6m54s overall compared
+with the previous warm run. Restores from a cache populated by the production
+profile took about 5s on x64 and 9s on ARM64. These are individual samples.
+The costs use the rounded runner prices below, before credits and storage.
+They describe the 32-vCPU Blacksmith runs only. Free tier quotas still
+apply. The same timings have not been established on other providers.
+
+All three PR profile runs matched the original test totals on each architecture
+(612 Rust tests each) and passed all 29 Python packaging tests. The two
+uninstrumented runs confirmed misses on both architectures for the cold
+case and hits on both for the warm case. Each of the four archives contained
+460 files. Checksums, architecture, executable modes, pinned revisions and
+the inventory of non-binary files were verified across both runs.
+
+The [production profile replay](https://github.com/SideriteMC/Siderite/actions/runs/52871751535)
+with parallel client tests took 8m39s for x64 and 14m42s overall, including
+cache saves, at an estimated $1.184. Main and release builds retain production
+optimization. The five and ten minute targets apply to PR verification.
+
+To revert the PR optimization independently, remove the workflow block
+that sets `SIDERITE_PR_BUILD` and `PR_ARCHIVE`. That restores the default
+release settings and compression. The unmodified production cache remains
+usable for debug test dependencies.
+
+## Earlier parallel builds on December 31
+
+The first parallel version ran the engine, utilities and tests concurrently.
 ARM64 uses the same steps. Both use 32 vCPUs on pushes and pull requests.
 Packaging still uses four. These are first attempts on the same Rust and
 Horizon versions as the December 30 runs, with the same release flags and tests.
