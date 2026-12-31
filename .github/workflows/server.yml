@@ -68,7 +68,7 @@ jobs:
           workspaces: horizon -> ../target/horizon
           key: parallel-${{ hashFiles('horizon/Cargo.toml', 'horizon/Cargo.lock', 'siderite/integration.patch', 'crates/siderite-plugin-sdk/Cargo.toml') }}
           cache-bin: false
-          save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/ci/tune-ci-replay-20261230' }}
+          save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
       - name: Verify the pinned server
         if: github.event_name != 'schedule'
         env:
