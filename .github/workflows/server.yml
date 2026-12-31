@@ -2,7 +2,7 @@ name: Siderite server
 
 on:
   push:
-    branches: [readme-only, main, ci/tune-ci-replay-20261230]
+    branches: [readme-only, main]
   pull_request:
   workflow_dispatch:
   schedule:
