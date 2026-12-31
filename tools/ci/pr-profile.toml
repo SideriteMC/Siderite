@@ -22,6 +22,7 @@ codegen-units = 128
 opt-level = 0
 codegen-units = 128
 
+# Keep the large generated mod bindings on the same fast path as the client.
 [profile.release.package.horizon-mod-host]
 opt-level = 0
 

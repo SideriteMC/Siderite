@@ -66,7 +66,7 @@ jobs:
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: horizon -> ../target/horizon
-          key: profile-cold-${{ hashFiles('horizon/Cargo.toml', 'horizon/Cargo.lock', 'siderite/integration.patch', 'crates/siderite-plugin-sdk/Cargo.toml') }}
+          key: parallel-v2-${{ hashFiles('horizon/Cargo.toml', 'horizon/Cargo.lock', 'siderite/integration.patch', 'crates/siderite-plugin-sdk/Cargo.toml') }}
           cache-bin: false
           save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
       - name: Verify the pinned server
@@ -79,19 +79,6 @@ jobs:
           # machine code for PR smoke tests. Pushes and dispatches use stock release.
           if [[ "$GITHUB_EVENT_NAME" == pull_request || "$GITHUB_REF" == refs/heads/ci/tune-ci-replay-20261230 ]]; then
             export SIDERITE_PR_BUILD=1
-            export RUSTC_WRAPPER="$RUNNER_TEMP/rustc-times"
-            cat > "$RUSTC_WRAPPER" <<'EOF'
-          #!/bin/bash
-          start=$SECONDS
-          "$@"
-          status=$?
-          duration=$((SECONDS - start))
-          if [[ $duration -ge 10 ]]; then
-            echo "TIMING $duration $CARGO_PKG_NAME $3 $CARGO_TARGET_DIR" >&2
-          fi
-          exit "$status"
-          EOF
-            chmod +x "$RUSTC_WRAPPER"
             echo 'PR_ARCHIVE=true' >> "$GITHUB_ENV"
             echo 'PR build for validation only. Production builds use the full release profile.' >> "$GITHUB_STEP_SUMMARY"
           fi
