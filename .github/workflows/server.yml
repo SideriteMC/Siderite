@@ -19,6 +19,7 @@ concurrency:
 jobs:
   packaging:
     runs-on: blacksmith-4vcpu-ubuntu-2404
+    timeout-minutes: 5
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -32,8 +33,10 @@ jobs:
           cargo run --locked -- workspace
           python3 -m unittest discover -s tests -v
   build:
-    runs-on: blacksmith-4vcpu-ubuntu-2204
-    timeout-minutes: 120
+    # Manual runs also build upstream. Keep the extra time within the same
+    # compute budget. Scheduled runs only check upstream on the small runner.
+    runs-on: ${{ github.event_name == 'schedule' && 'blacksmith-4vcpu-ubuntu-2204' || github.event_name == 'workflow_dispatch' && 'blacksmith-16vcpu-ubuntu-2204' || 'blacksmith-32vcpu-ubuntu-2204' }}
+    timeout-minutes: ${{ github.event_name == 'schedule' && 120 || github.event_name == 'workflow_dispatch' && 28 || 14 }}
     steps: &server_steps
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -63,11 +66,14 @@ jobs:
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: horizon -> ../target/horizon
-          key: ${{ hashFiles('horizon/Cargo.toml', 'horizon/Cargo.lock', 'siderite/integration.patch', 'crates/siderite-plugin-sdk/Cargo.toml') }}
+          key: parallel-${{ hashFiles('horizon/Cargo.toml', 'horizon/Cargo.lock', 'siderite/integration.patch', 'crates/siderite-plugin-sdk/Cargo.toml') }}
           cache-bin: false
           save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
       - name: Verify the pinned server
         if: github.event_name != 'schedule'
+        env:
+          SIDERITE_PARALLEL_BUILD: "1"
+          CARGO_BUILD_JOBS: "16"
         run: |
           cargo run --locked -- build
           git -C horizon diff --exit-code HEAD
@@ -100,6 +106,6 @@ jobs:
         run: cargo run --locked -- check-upstream
   build-arm:
     if: github.event_name != 'schedule'
-    runs-on: blacksmith-4vcpu-ubuntu-2404-arm
-    timeout-minutes: 120
+    runs-on: blacksmith-32vcpu-ubuntu-2404-arm
+    timeout-minutes: 25
     steps: *server_steps
