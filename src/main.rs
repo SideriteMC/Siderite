@@ -106,10 +106,10 @@ fn verify_server(
     release: bool,
 ) -> Result<()> {
     let sandbox = compatibility::Sandbox::new()?;
-    let cargo = |task: &str, packages: &[&str]| -> Result<()> {
+    let cargo = |dir: &Path, task: &str, packages: &[&str]| -> Result<()> {
         let mut cmd = Command::new("cargo");
         cmd.current_dir(source)
-            .env("CARGO_TARGET_DIR", target)
+            .env("CARGO_TARGET_DIR", dir)
             .env("CARGO_INCREMENTAL", "0")
             .env("CARGO_PROFILE_DEV_DEBUG", "0")
             .env_remove("HORIZON_GAME_BUILD_ID")
@@ -125,24 +125,17 @@ fn verify_server(
         ensure!(status.success(), "cargo {task} failed for {packages:?}");
         Ok(())
     };
-    // Keep the two feature sets separate, as in Horizon's docs/hosting.md.
-    cargo(
-        "test",
-        &[
+    let test = |packages: &[&str]| cargo(target, "test", packages);
+    let engine_tests = || {
+        test(&[
             "-p",
             "siderite-plugin-sdk",
             "-p",
             "horizon-command",
             "--quiet",
-        ],
-    )?;
-    cargo(
-        "test",
-        &["-p", "horizon-items", "--lib", "a_potion_named_item_id"],
-    )?;
-    cargo(
-        "test",
-        &[
+        ])?;
+        test(&["-p", "horizon-items", "--lib", "a_potion_named_item_id"])?;
+        test(&[
             "-p",
             "horizon-client-render",
             "-p",
@@ -154,39 +147,71 @@ fn verify_server(
             "clock::siderite::",
             "tps_commands_are_always_in_the_network_tree",
             "a_lagged_tick_batch_does_not_teleport_a_fast_flyer_back",
-        ],
-    )?;
-    cargo(
-        "build",
-        &[
-            "-p",
-            "horizon-server",
-            "-p",
-            "horizon-prepare",
-            "-p",
-            "siderite-plugin-sdk",
-        ],
-    )?;
-    cargo(
-        "build",
-        &[
-            "-p",
-            "horizon-game",
-            "--no-default-features",
-            "--features",
-            "upstream-parallel-mobs",
-            "--bin",
-            "horizon-client",
-        ],
-    )?;
-    let bin = target.join(if release { "release" } else { "debug" });
-    for (from, to) in [
-        ("horizon-server", "horizon-server"),
-        ("horizon-client", "horizon-engine"),
-        ("horizon-prepare", "horizon-prepare"),
-        ("siderite-plugin", "siderite-plugin"),
+        ])
+    };
+    let server_tests = || test(&server_test_args());
+
+    // The two release feature sets must stay separate. Give the tools their
+    // own Cargo lock when building concurrently. Tests use the debug profile.
+    let parallel = release && env::var("SIDERITE_PARALLEL_BUILD").as_deref() == Ok("1");
+    let separate_tools = target.join("tools");
+    let tools_target = if parallel {
+        separate_tools.as_path()
+    } else {
+        target
+    };
+    let tools = || {
+        cargo(
+            tools_target,
+            "build",
+            &[
+                "-p",
+                "horizon-server",
+                "-p",
+                "horizon-prepare",
+                "-p",
+                "siderite-plugin-sdk",
+            ],
+        )
+    };
+    let engine = || {
+        cargo(
+            target,
+            "build",
+            &[
+                "-p",
+                "horizon-game",
+                "--no-default-features",
+                "--features",
+                "upstream-parallel-mobs",
+                "--bin",
+                "horizon-client",
+            ],
+        )
+    };
+    if parallel {
+        std::thread::scope(|scope| -> Result<()> {
+            let engine = scope.spawn(engine);
+            let tools = scope.spawn(tools);
+            engine_tests()?;
+            server_tests()?;
+            tools.join().expect("tools build panicked")?;
+            engine.join().expect("engine build panicked")
+        })?;
+    } else {
+        engine_tests()?;
+        tools()?;
+        engine()?;
+    }
+
+    let profile = if release { "release" } else { "debug" };
+    for (dir, from, to) in [
+        (tools_target, "horizon-server", "horizon-server"),
+        (target, "horizon-client", "horizon-engine"),
+        (tools_target, "horizon-prepare", "horizon-prepare"),
+        (tools_target, "siderite-plugin", "siderite-plugin"),
     ] {
-        fs::copy(program(&bin, from), program(stage, to))
+        fs::copy(program(&dir.join(profile), from), program(stage, to))
             .with_context(|| format!("staging {from}"))?;
     }
     upstream::stage_inputs(source, stage)?;
@@ -194,6 +219,13 @@ fn verify_server(
     fs::write(stage.join("HORIZON_REVISION"), format!("{sha}\n"))?;
     compatibility::smoke_test(stage)?;
     compatibility::check_plugins(stage, source)?;
+    if !parallel {
+        server_tests()?;
+    }
+    Ok(())
+}
+
+fn server_test_args() -> Vec<&'static str> {
     let mut tests = vec![
         "--lib",
         "-p",
@@ -218,6 +250,5 @@ fn verify_server(
             "Windows runs the portable suite. Linux CI covers four additional network deadlines."
         );
     }
-    cargo("test", &tests)?;
-    Ok(())
+    tests
 }
