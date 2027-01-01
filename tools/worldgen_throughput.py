@@ -66,6 +66,8 @@ def main():
     parser.add_argument("resources", type=Path)
     parser.add_argument("--passes", type=int, default=3)
     parser.add_argument("--workers", type=int, default=16)
+    parser.add_argument("--require-specialized", action="store_true",
+                        help="require the density program on every candidate batch terrain chunk")
     area = parser.add_mutually_exclusive_group()
     area.add_argument("--smoke", action="store_true")
     area.add_argument("--horizonx", action="store_true",
@@ -111,6 +113,12 @@ def main():
                 sys.exit(f"Executable changed during benchmark for {case} pass {i+1}")
             for row in rows:
                 count = row["verified"]
+                if args.require_specialized and exe == binary and mode != "stream":
+                    profile = row["profile"]
+                    runs = profile.get("specialized_chunks", 0)
+                    if not runs or runs != profile["generated"]:
+                        sys.exit(f"Density program ran on {runs}/{profile['generated']} terrain "
+                                 f"chunks in {case} pass {i+1} ({count} saved)")
                 print(json.dumps({"pass": i + 1, "case": case, "binary_sha256": digests[exe],
                                   **row}), flush=True)
                 identity = (row["seed"], row["center_blocks"], row["checksum"], row["nbt_sha256"])
@@ -133,8 +141,15 @@ def main():
             f"{k}={statistics.median(r['stages_s'][k] for r in rows):.3f}s"
             for k in rows[0]["stages_s"]
         )
+        coverage = ""
+        profile = rows[0].get("profile")
+        if profile and "specialized_chunks" in profile:
+            coverage = f"  specialized={profile['specialized_chunks']}/{profile['generated']}"
+            vertices = profile.get("cave_vertices")
+            if vertices and vertices["total"]:
+                coverage += f"  cave vertices skipped={vertices['skipped']/vertices['total']:.1%}"
         print(f"{count:>6} {case:9}  {packed:,.1f} packed/s  {saved:,.1f} saved/s{spread}  "
-              f"{saved/14000:.1%} of 14k  {stages}", file=sys.stderr)
+              f"{saved/14000:.1%} of 14k  {stages}{coverage}", file=sys.stderr)
 
 
 if __name__ == "__main__":

@@ -204,10 +204,15 @@ impl Bench {
         let mut totals = [0.0; 5];
         let mut generated = 0;
         let (mut eligible, mut reused) = (0, 0);
+        let (mut specialized, mut cave_vertices, mut skipped) = (0, 0, 0);
         for id in 0..rayon::current_num_threads() {
             workers.with_existing(id, |worker| {
                 let t = worker.stage_timings();
                 let [points, hits] = worker.terrain_border_samples();
+                let [runs, vertices, omitted] = worker.terrain_program_stats();
+                specialized += runs;
+                cave_vertices += vertices;
+                skipped += omitted;
                 eligible += points;
                 reused += hits;
                 generated += t.chunks;
@@ -274,7 +279,9 @@ impl Bench {
             json!({"terrain":proto,
                     "decoration":decorated-proto,"finish":finished-decorated,
                     "light":start.elapsed().as_secs_f64()-finished}),
-            json!({"tile":tile,"generated":generated,"border_samples":{"eligible":eligible,"reused":reused},"terrain_worker_s":{
+            json!({"tile":tile,"generated":generated,"specialized_chunks":specialized,
+                "cave_vertices":{"total":cave_vertices,"skipped":skipped},
+                "border_samples":{"eligible":eligible,"reused":reused},"terrain_worker_s":{
                 "biomes":biomes,"structures":structures,"fused":fused,"surface":surface,"carvers":carvers}}),
         )
     }

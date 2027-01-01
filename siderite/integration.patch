@@ -1334,20 +1334,114 @@ index fc32531e..472541d4 100644
  }
  
  /// Whether this process is a dedicated server, whose tree has the dedicated
+diff --git a/crates/horizon-core/src/density/arithmetic.rs b/crates/horizon-core/src/density/arithmetic.rs
+index e8956443..ff4348e8 100644
+--- a/crates/horizon-core/src/density/arithmetic.rs
++++ b/crates/horizon-core/src/density/arithmetic.rs
+@@ -317,7 +317,7 @@ impl UnaryOp {
+ 
+     /// Dispatch once per volume so each loop has one fixed arithmetic operation.
+     /// Keep the scalar expression shared, including the bulk min/max behavior.
+-    fn apply_bulk(self, buffer: &mut [f32]) {
++    pub(super) fn apply_bulk(self, buffer: &mut [f32]) {
+         // Specialization can reverse which NaN operand supplies the payload.
+         // Retain the original dispatch for non-finite constant operands.
+         let non_finite = match self {
+@@ -370,6 +370,9 @@ pub struct UnarySampler {
+     pub operation: UnaryOp,
+ }
+ impl DensitySampler for UnarySampler {
++    fn terrain_node(&self) -> Option<&dyn std::any::Any> {
++        Some(self)
++    }
+     fn slab_inputs<'a>(
+         &'a self,
+         _: &'a SamplerContext,
+@@ -529,6 +532,9 @@ pub struct BinarySampler {
+     pub operation: BinaryOp,
+ }
+ impl DensitySampler for BinarySampler {
++    fn terrain_node(&self) -> Option<&dyn std::any::Any> {
++        Some(self)
++    }
+     fn slab_inputs<'a>(
+         &'a self,
+         _: &'a SamplerContext,
+diff --git a/crates/horizon-core/src/density/graph/compiler.rs b/crates/horizon-core/src/density/graph/compiler.rs
+index fbd3c507..4d23431a 100644
+--- a/crates/horizon-core/src/density/graph/compiler.rs
++++ b/crates/horizon-core/src/density/graph/compiler.rs
+@@ -871,11 +871,18 @@ impl DensityCompiler {
+                 right_max: bounds.unwrap().max(),
+             },
+         };
+-        Ok(Arc::new(BinarySampler {
++        let binary = BinarySampler {
+             left,
+             right,
+             operation,
+-        }))
++        };
++        if kind == GraphBinary::Minimum
++            && self.coordinate_map.is_none()
++            && let Some(program) = interpolation::TerrainProgram::compile(&binary)
++        {
++            return Ok(Arc::new(program));
++        }
++        Ok(Arc::new(binary))
+     }
+ }
+ 
+@@ -886,6 +893,10 @@ impl DensityCompiler {
+ struct FullVolumeChoice(RangeChoiceSampler);
+ 
+ impl DensitySampler for FullVolumeChoice {
++    fn terrain_node(&self) -> Option<&dyn std::any::Any> {
++        Some(&self.0)
++    }
++
+     fn sample_value(
+         &self,
+         context: &mut SamplerContext,
+diff --git a/crates/horizon-core/src/density/interpolation.rs b/crates/horizon-core/src/density/interpolation.rs
+index bac4b15f..c99f1cd8 100644
+--- a/crates/horizon-core/src/density/interpolation.rs
++++ b/crates/horizon-core/src/density/interpolation.rs
+@@ -1,6 +1,9 @@
+ use super::*;
+ use horizon_simd::{CpuWisdom, F32, Isa, Simd, Wisdom};
+ 
++mod terrain;
++pub(super) use terrain::TerrainProgram;
++
+ /// Linear `UpscaleFunction` interpolation over a coarse density grid. Scalar
+ /// and volume queries retain vanilla's distinct floating-point paths and child
+ /// bulk calls.
+@@ -1609,6 +1612,9 @@ horizon_simd::kernel! {
+     }
+ }
+ impl DensitySampler for InterpolatedSampler {
++    fn terrain_node(&self) -> Option<&dyn std::any::Any> {
++        Some(self)
++    }
+     fn slab_inputs<'a>(
+         &'a self,
+         context: &'a SamplerContext,
 diff --git a/crates/horizon-core/src/density/mod.rs b/crates/horizon-core/src/density/mod.rs
-index 2efd8225..31dd48d9 100644
+index 2efd8225..ced157cc 100644
 --- a/crates/horizon-core/src/density/mod.rs
 +++ b/crates/horizon-core/src/density/mod.rs
-@@ -108,6 +108,8 @@ impl std::error::Error for SampleError {}
+@@ -108,6 +108,9 @@ impl std::error::Error for SampleError {}
  pub struct SamplerContext {
      scratch: Vec<Vec<f32>>,
      tiles: Option<cells::Tiles>,
 +    borders: Vec<NoiseBorders>,
 +    border_samples: [u64; 2],
++    terrain_program_stats: [u64; 3],
      cache_buffers: Vec<Vec<f32>>,
      caches: Option<Vec<cache::CacheCell>>,
      fields: WorldFields,
-@@ -307,6 +309,11 @@ fn take_fitting(pool: &mut Vec<Vec<f32>>, size: usize) -> Vec<f32> {
+@@ -307,6 +310,16 @@ fn take_fitting(pool: &mut Vec<Vec<f32>>, size: usize) -> Vec<f32> {
      best.map_or_else(Vec::new, |index| pool.swap_remove(index))
  }
  impl SamplerContext {
@@ -1356,10 +1450,15 @@ index 2efd8225..31dd48d9 100644
 +        self.border_samples
 +    }
 +
++    /// Specialized terrain volumes, total and skipped coarse cave vertices.
++    pub fn terrain_program_stats(&self) -> [u64; 3] {
++        self.terrain_program_stats
++    }
++
      /// Lends `sample` a pooled buffer of `size` values. They are whatever the last use left, so
      /// `sample` writes every value it reads. The buffer keeps its longest length: cutting it to
      /// each request would zero the rest again for the next longer one.
-@@ -323,9 +330,8 @@ impl SamplerContext {
+@@ -323,9 +336,8 @@ impl SamplerContext {
          self.scratch.push(buffer);
          result
      }
@@ -1371,7 +1470,7 @@ index 2efd8225..31dd48d9 100644
      pub fn reset(&mut self) {
          self.clear_caches();
          self.fields = WorldFields::default();
-@@ -467,6 +473,7 @@ impl SamplerContext {
+@@ -467,6 +479,7 @@ impl SamplerContext {
      pub fn clear_scratch(&mut self) {
          self.scratch.clear();
          self.cache_buffers.clear();
@@ -1379,7 +1478,30 @@ index 2efd8225..31dd48d9 100644
      }
  }
  
-@@ -950,6 +957,150 @@ pub struct NoiseSampler {
+@@ -477,6 +490,12 @@ impl SamplerContext {
+ pub type CellRangeMemo = crate::fast_hash::FxHashMap<usize, Option<Interval>>;
+ 
+ pub trait DensitySampler: std::fmt::Debug + Send + Sync {
++    /// Built-in operation for the terrain volume compiler. External samplers
++    /// stay opaque. A wrapper may expose an equivalent dense bulk operation.
++    #[doc(hidden)]
++    fn terrain_node(&self) -> Option<&dyn std::any::Any> {
++        None
++    }
+     /// Bound a terrain cell. None rejects tiling the graph. NAI keeps the
+     /// cell on the bulk path. Before capture every child must be checked.
+     /// Children are reached through [`Self::cell_range_shared`], adding
+@@ -746,6 +765,9 @@ fn visit(
+ #[derive(Clone, Copy, Debug)]
+ pub struct ConstantSampler(pub f32);
+ impl DensitySampler for ConstantSampler {
++    fn terrain_node(&self) -> Option<&dyn std::any::Any> {
++        Some(self)
++    }
+     fn slab_inputs<'a>(
+         &'a self,
+         _: &'a SamplerContext,
+@@ -950,6 +972,150 @@ pub struct NoiseSampler {
      pub xz_scale: f64,
      pub y_scale: f64,
  }
@@ -1530,7 +1652,7 @@ index 2efd8225..31dd48d9 100644
  impl DensitySampler for NoiseSampler {
      fn pointwise_inputs(&self) -> Option<Vec<&Arc<dyn DensitySampler>>> {
          Some(Vec::new())
-@@ -967,29 +1118,20 @@ impl DensitySampler for NoiseSampler {
+@@ -967,29 +1133,20 @@ impl DensitySampler for NoiseSampler {
      }
      fn sample_volume(
          &self,
@@ -1564,6 +1686,29 @@ index 2efd8225..31dd48d9 100644
      }
  }
  
+diff --git a/crates/horizon-core/src/density/selection.rs b/crates/horizon-core/src/density/selection.rs
+index b804c1b0..eca89d21 100644
+--- a/crates/horizon-core/src/density/selection.rs
++++ b/crates/horizon-core/src/density/selection.rs
+@@ -113,7 +113,7 @@ horizon_simd::kernel! {
+ horizon_simd::kernel! {
+     /// Sets bit `y` of `columns[i]` where `min <= value < max` for value `y` of the `i`th run of
+     /// `size_y` (1 to 64) `values`, and clears the others.
+-    fn in_range_columns_simd<'a, S: Simd>(
++    pub(super) fn in_range_columns_simd<'a, S: Simd>(
+         s: S,
+         min: f32,
+         max: f32,
+@@ -364,6 +364,9 @@ impl RangeChoiceSampler {
+     }
+ }
+ impl DensitySampler for RangeChoiceSampler {
++    fn terrain_node(&self) -> Option<&dyn std::any::Any> {
++        Some(self)
++    }
+     fn slab_inputs<'a>(
+         &'a self,
+         _: &'a SamplerContext,
 diff --git a/crates/horizon-core/src/density/tests.rs b/crates/horizon-core/src/density/tests.rs
 index 636f3582..61a99b8b 100644
 --- a/crates/horizon-core/src/density/tests.rs
@@ -1632,6 +1777,20 @@ index 636f3582..61a99b8b 100644
  #[test]
  fn clamp_rejects_invalid_bounds_after_sampling_its_input() {
      let mut context = SamplerContext::default();
+diff --git a/crates/horizon-core/src/density/upscale.rs b/crates/horizon-core/src/density/upscale.rs
+index a528139d..e348237d 100644
+--- a/crates/horizon-core/src/density/upscale.rs
++++ b/crates/horizon-core/src/density/upscale.rs
+@@ -126,6 +126,9 @@ fn multiply_coefficients(
+ }
+ 
+ impl DensitySampler for UpscaleSampler {
++    fn terrain_node(&self) -> Option<&dyn std::any::Any> {
++        Some(self.linear.as_ref()?)
++    }
+     fn slab_inputs<'a>(
+         &'a self,
+         context: &'a SamplerContext,
 diff --git a/crates/horizon-core/src/noise/perlin.rs b/crates/horizon-core/src/noise/perlin.rs
 index 58452ae0..0535c38d 100644
 --- a/crates/horizon-core/src/noise/perlin.rs
@@ -2763,16 +2922,20 @@ index dc4eb091..fd642ba6 100644
  fn closest_tie_breaking_and_overflow_matches_vanilla_across_all_isas() {
      fn vanilla_closest(cells: &Cells, y: i32) -> ([i32; 4], [usize; 4]) {
 diff --git a/crates/horizon-world/src/worldgen/generator.rs b/crates/horizon-world/src/worldgen/generator.rs
-index 86f63b0e..73747aef 100644
+index 86f63b0e..bec5cc4f 100644
 --- a/crates/horizon-world/src/worldgen/generator.rs
 +++ b/crates/horizon-world/src/worldgen/generator.rs
-@@ -4396,6 +4396,10 @@ impl GeneratorWorker {
+@@ -4396,6 +4396,14 @@ impl GeneratorWorker {
      pub fn stage_timings(&self) -> StageTimings {
          self.state.timings
      }
 +    /// Eligible and reused interpolation lattice points for terrain generation.
 +    pub fn terrain_border_samples(&self) -> [u64; 2] {
 +        self.state.terrain_context.border_samples()
++    }
++    /// Specialized terrain volumes, total and skipped coarse cave vertices.
++    pub fn terrain_program_stats(&self) -> [u64; 3] {
++        self.state.terrain_context.terrain_program_stats()
 +    }
      /// FEATURES status for `region[4]`. The region is a 3×3 neighborhood in
      /// row-major order: index `(dz + 1) * 3 + (dx + 1)` around the center.

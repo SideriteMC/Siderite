@@ -6,7 +6,99 @@ squares. A separate mode compares streaming, linear and tiled scheduling. The
 default codec is zlib. LZ4 measures the speed and size tradeoff of another supported
 region codec.
 
-## Current local results
+## Specialized density execution
+
+The control is `89096f0b66`. Both builds use the same generator inputs,
+6×6 jobs, 16 workers, lighting, encoding and region writer. The candidate
+changes how the engine evaluates the final Overworld density.
+
+The highest median on the 16,384-chunk square was **2,159 saved chunks/s**
+with LZ4, up 4.0% and **15.4% of 14,000/s**. The default zlib result
+was almost unchanged. These are medians of four pairs per codec, with
+fresh processes and alternating order on the same Windows Ryzen 5 7600X
+(6 cores, 12 threads, 32 GB RAM, native CPU flags, 26.4.1 data).
+The executable SHA-256 prefixes were `a92094e1bd17` and `1406989b0a9f`.
+
+| Square | Codec | Previous packed/s | New packed/s | Previous saved/s | New saved/s | New saved/s range |
+|---|---|---:|---:|---:|---:|---:|
+| 16,384 far | zlib | 1,916 | 1,920 | 1,863 | 1,869 | 1,449–1,948 |
+| 16,384 far | LZ4 | 2,143 | 2,225 | 2,076 | 2,159 | 2,089–2,195 |
+| 4,096 origin | zlib | 1,506 | 1,725 | 1,488 | 1,699 | 1,269–1,722 |
+| 4,096 origin | LZ4 | 1,700 | 1,716 | 1,671 | 1,683 | 1,643–1,773 |
+
+LZ4 used 53% more region space on the distant square. The new program
+won all four distant pairs with LZ4 and three with zlib. Background
+load varied, especially during the zlib runs. A local wrapper measured
+Windows process CPU time across startup, both squares and verification.
+All eight pairs used less CPU time with the program. Median CPU time
+fell from 104.07 to 100.40 seconds for zlib and 98.62 to 94.68 for LZ4.
+
+| Far stage, median seconds | Previous zlib | New zlib | Previous LZ4 | New LZ4 |
+|---|---:|---:|---:|---:|
+| Terrain | 4.776 | 4.064 | 4.204 | 3.966 |
+| Feature placement | 2.363 | 2.684 | 2.341 | 2.283 |
+| Finishing | 0.157 | 0.163 | 0.149 | 0.152 |
+| Lighting | 0.501 | 0.607 | 0.478 | 0.503 |
+| Encoding and compression | 0.913 | 1.218 | 0.436 | 0.503 |
+| Region writes and sync | 0.246 | 0.274 | 0.287 | 0.232 |
+
+At 14,000/s the entire far run has **1.17 s**. Terrain and feature
+placement each exceed that budget. Throughput uses the measured totals.
+The independent stage medians need not sum to the median total.
+
+The program handled all 4,900 and 17,956 terrain chunks, including the
+border rings. It skipped 43.6% and 46.4% of coarse cave vertices. On the
+distant square that eliminated 6,136,398 of 13,219,825 grid positions
+shared by three fields. Eligible terrain noise samples fell from 267.9
+million to 256.3 million across all fields before border reuse.
+
+The paired runs and an additional zlib pair with seed `-75814231` checked
+**368,640 chunk readbacks** across 40,960 distinct seed and position
+combinations. Blocks, biomes, light and decoded NBT agreed. The compressed
+region records also matched byte for byte within each codec. A separate
+`--horizonx --compare` pass checked 83,464 more readbacks across tiled,
+streaming, linear and LZ4 runs. The historical 16,641-chunk square reached
+1,940 saved/s with tiled zlib and 2,217 with LZ4 in that single pass.
+
+### Execution plan
+
+The compiler recognizes the combination of five linear 4×8×4 upscales,
+squeeze, range choice, two absolute ridges and their minimum with land.
+It reads the thresholds and multipliers from the compiled operations.
+The same noise samplers fill the five coarse grids in their original
+order. The structure adjustment still runs after the minimum.
+
+The SIMD loop interpolates one X plane and one Z column at a time.
+It combines the five fields as it expands Y, keeping the original
+floating-point operation order, tie handling and eight-block ramp.
+A 184-row chunk uses 15 KiB of scratch for the five grids and the
+interpolation workspace. One expanded intermediate alone took 184 KiB.
+This excludes the output, scratch in child samplers and their caches.
+
+For each cave selector vertex outside a conservative negative interval,
+the program keeps the entire surrounding 3×3×3 neighborhood. That covers
+every corner of each cell that could select cave thickness or either
+ridge. The three fields can skip the remaining positions. A constant
+selector branch can skip all three. Unrecognized graphs, mapped coordinates,
+scalar and masked queries, partial cells, small volumes, sparse previews
+and non-unit strides retain the existing evaluator.
+
+A temporary side-by-side check compared the program's output with the
+original sampler tree before the structure adjustment. All **22,179,840
+density values** matched bit for bit across 343 volumes. These included
+the prepared Overworld worker test on seed `12345` plus two 12×12 squares
+at the benchmark centers on seed `114862964781274189`. The program skipped
+some cave vertices on 195 volumes and all cave vertices on 69 more.
+The regression test also compares a mixed selector with skipped vertices
+set to NaN on every supported SIMD path.
+
+A separate synthetic test with cheap corner inputs
+timed the program against the ordinary sampler tree. Median time per mixed
+184-row volume fell from 62.1 to 30.5 μs and per 224-row volume from 66.5
+to 37.4 μs across 12 alternating pairs of 384 evaluations. Those timings
+exclude the real cost of noise, generation and saving.
+
+## Previous results with shared noise borders
 
 The 16-worker experiment reached **2,122 saved chunks/s** with default
 zlib on the distant square, 15.2% of the 14,000/s target. The previous
@@ -280,14 +372,14 @@ python tools/worldgen_throughput.py $bench $resources --workers 16 --compare --p
 python tools/worldgen_throughput.py $bench $resources --workers 16 --horizonx --compare --passes 1 > target/historical.jsonl
 ```
 
-For the current comparison, build the benchmark from `02a6c5a8b4` in a
+For the density comparison, build the benchmark from `89096f0b66` in a
 separate recursive checkout using the same profile and flags. Copy that
-executable to `target/control-hot.exe` in the candidate checkout.
+executable to `target/arch3.exe` in the candidate checkout.
 
 ```powershell
-python tools/worldgen_throughput.py $bench $resources --baseline target/control-hot.exe --passes 4 > target/paired.jsonl
-python tools/worldgen_throughput.py $bench $resources --baseline target/control-hot.exe --passes 1 --seed -75814231 > target/second.jsonl
-python tools/worldgen_throughput.py $bench $resources --baseline target/control-hot.exe --passes 4 --lz4 > target/lz4.jsonl
+python tools/worldgen_throughput.py $bench $resources --baseline target/arch3.exe --require-specialized --passes 4 > target/paired.jsonl
+python tools/worldgen_throughput.py $bench $resources --baseline target/arch3.exe --require-specialized --passes 1 --seed -75814231 > target/second.jsonl
+python tools/worldgen_throughput.py $bench $resources --baseline target/arch3.exe --require-specialized --passes 4 --lz4 > target/lz4.jsonl
 ```
 
 The Python driver starts each pass and mode in a new process with a private temporary
@@ -306,6 +398,14 @@ intervals overlap and include scheduling delays. The `fused` timer covers
 noise, aquifers and the combined terrain and surface pass. The separate
 `surface` timer stays at zero for this Overworld path. `profile.generated`
 counts all terrain columns including the three outer rings.
+
+`--require-specialized` fails if the candidate batch generator did not use
+the density program once per generated terrain chunk. The control and
+streaming runs are exempt. `profile.specialized_chunks` counts those calls.
+`profile.cave_vertices` counts positions on the selector grid once per
+vertex, even though three fields share the mask. Skipped vertices measure
+how much of that grid the program can discard. Actual noise work also
+depends on vertical limits and reuse of neighboring chunks.
 
 `profile.border_samples` counts eligible Perlin samples in the terrain
 context and how many came from previously generated neighbors. A masked
