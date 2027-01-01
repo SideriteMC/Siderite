@@ -6,7 +6,119 @@ squares. A separate mode compares streaming, linear and tiled scheduling. The
 default codec is zlib. LZ4 measures the speed and size tradeoff of another supported
 region codec.
 
-## Local results
+## Current local results
+
+The 16-worker experiment reached **2,122 saved chunks/s** with default
+zlib on the distant square, 15.2% of the 14,000/s target. The previous
+branch build reached 1,900/s. The zlib median rose 11.7%, but the LZ4
+median fell 8.9%. Background load varied substantially. These trials do
+not establish a consistent end-to-end speedup across codecs.
+
+The table gives medians of four fresh processes per build and codec, with
+the order reversed on alternating passes. The range covers every saved
+rate in that series. The machine ran Windows on a Ryzen 5 7600X with
+6 cores, 12 logical processors and 32 GB RAM. Both builds used native
+CPU flags and Minecraft 26.4.1 data. The previous and new executable
+SHA-256 prefixes were `8509e80905f4` and `a92094e1bd17`.
+
+| Square | Codec | Previous packed/s | New packed/s | Previous saved/s | New saved/s | New saved/s range |
+|---|---|---:|---:|---:|---:|---:|
+| 16,384 far | zlib | 1,958 | 2,193 | 1,900 | 2,122 | 1,112–2,486 |
+| 16,384 far | LZ4 | 2,317 | 2,086 | 2,219 | 2,021 | 1,584–2,376 |
+| 4,096 origin | zlib | 1,722 | 1,837 | 1,693 | 1,808 | 1,383–1,985 |
+| 4,096 origin | LZ4 | 1,939 | 1,765 | 1,897 | 1,725 | 1,484–2,005 |
+
+The distant square needs to finish in **1.17 s** to reach 14,000/s.
+Terrain alone took 3.94 s and feature placement took 2.12 s. Removing the
+entire encoding and disk costs would still leave both stages over budget.
+The new cache supplied 51.8 million of 267.9 million eligible noise samples
+on the distant square and 14.8 million of 70.8 million at the origin.
+
+| Median stage seconds, far zlib | Previous | New |
+|---|---:|---:|
+| Terrain | 4.506 | 3.940 |
+| Feature placement | 2.190 | 2.124 |
+| Finishing | 0.158 | 0.135 |
+| Lighting | 0.550 | 0.504 |
+| Encoding and compression | 0.981 | 0.895 |
+| Region writes and sync | 0.259 | 0.251 |
+
+The paired series and a separate zlib pair on seed `-75814231` checked
+368,640 readbacks. Both builds matched for terrain, biomes, lighting,
+decoded NBT and compressed records within each codec. One additional
+`--horizonx --compare` pass checked 83,464 readbacks across tiled, linear,
+streaming and LZ4 modes. All matched on terrain and decoded NBT. The tiled
+zlib run saved 2,131/s on the 16,641-chunk historical area.
+
+A separate two-pass sweep reversed the order of seven configurations
+and collected Windows process times. For the standard 6×6 jobs, median
+CPU time fell from 103.59 to 101.15 seconds with zlib and from 100.55 to
+98.37 with LZ4. These totals include startup, both squares and verification.
+Far saved rates changed from 1,865 to 2,095/s with zlib and from 1,978
+to 1,996/s with LZ4. The 4×4 and 8×8 variants saved 1,972 and 1,952/s
+with LZ4. Clustering alone reached 2,099/s in that small LZ4 sweep,
+so the measurements do not isolate a speedup from noise reuse alone.
+
+The initial pair, smoke test and tuning sweep added 327,840 readbacks,
+bringing the total across these checks to **779,944**. The intentionally
+discarded prototype with a differing digest is excluded.
+
+## Interpreting the 14,000 target
+
+The supplied comparisons time three different workloads. The first chart
+claims 14,834 chunks/s with 16 workers through lighting and packing, with no
+disk writes. The later charts give 12,997/s for 4,096 new chunks saved near the
+origin and 13,795/s for a 16,384-chunk distant square. The clip says it was
+drawn afterwards. Its total rises from 32,856 to 178,514 across ten one-second
+intervals, about 14,566/s. That checks the counter's arithmetic. It gives no
+information about what each chunk contains or how long rendering took.
+
+The historical and current comparison areas differ slightly.
+
+- [HorizonX's December 19 report](https://github.com/SaphirePay/HorizonX/blob/master/horizonsx/docs/performance/chunk-throughput.md)
+  matches the quoted Calcite 26.3 value of 1,473.3/s. It used a Ryzen 7
+  7800X3D, 4,225 warm-up chunks and 16,641 measured chunks. Its timer
+  stopped at the server's completion message, before shutdown and final
+  flush. Use `--horizonx` here for those coordinates, −32 through 32 and
+  62,436 through 62,564 on both axes. Our saved timer includes sync.
+- [Calcite's benchmark](https://github.com/ellipog/calcite/blob/main/bench/README.md#worldgen-benchmark)
+  counts chunk midpoints. Its 128×128 square and 512-block origin warm-up
+  are the default here. We use its vanilla-terrain option without packs.
+
+I couldn't verify the Blood build, its CPU, its compression or a world
+comparison against Siderite. Two public projects describe relevant techniques.
+[HorizonX](https://github.com/SaphirePay/HorizonX/commit/e59aee7d0979d3ff3a6607482306ba321d1a6518)
+shares density corners, resolves uniform fluid bands together and skips
+interpolation where bounds prove air or stone. Its reported 16-worker result
+was about 1,545/s. [MC Hyper's Blood terrain work](https://github.com/Noisemaker111/mc-hyper/commit/3250f9f468db7c2124de44d6cf6d0e67ee07e742)
+also skips unnecessary noise and writes sections in bulk. Its 7.5× result
+measured the terrain kernel alone. Neither source establishes the method
+behind the supplied 14,834/s figure.
+
+## Architecture experiments
+
+The control for this series is `02a6c5a8b4`, the previous local experiment.
+Use that revision's executable as `--baseline` for the default squares.
+Both builds use the same seed, world data, feature order, lighting, NBT
+encoder and region writer. The tile scheduler is specific to the offline
+benchmark. The Perlin change is in the engine overlay.
+
+- A first cache at the tiled interpolation step had zero hits. Tracing
+  prepared Overworld generation showed that the expensive 5×24×5 grids
+  bypassed that step. The retained cache works at the underlying noise
+  sampler, before the graph combines fields.
+- A scheduler that finished, lit and encoded columns during decoration
+  produced a different saved NBT digest for the far square despite matching
+  blocks, biomes and light. It was rejected. Delaying encoding until all
+  decoration finished restored matching output on both seeds. The overlap
+  used slightly more CPU than the simpler clustered scheduler in two trials,
+  so the retained design keeps the separate stages.
+- Workers claim adjacent tiles in reverse Morton order. The order of
+  overlapping feature writes is unchanged. The new noise regression test
+  compares adjacent grids with independent, full-volume noise evaluations
+  after changing the mask, vertical extent, scale and seed.
+
+## Earlier results for the previous branch build
 
 The candidate's fastest median on the far square was **2,087 saved chunks/s**
 with 16 workers and LZ4, or **14.9% of 14,000/s**. The control reached 2,131/s
@@ -165,18 +277,17 @@ Pop-Location
 $bench = "target/siderite/target/fast/examples/worldgen_throughput.exe"
 python tools/worldgen_throughput.py $bench $resources --workers 16 --compare --passes 1 --smoke
 python tools/worldgen_throughput.py $bench $resources --workers 16 --compare --passes 4 > target/worldgen.jsonl
+python tools/worldgen_throughput.py $bench $resources --workers 16 --horizonx --compare --passes 1 > target/historical.jsonl
 ```
 
-For an engine comparison, build the benchmark from `c0d203f9e7` in a separate
-recursive checkout using the same profile and flags. Copy that executable to
-`target/control-hot.exe` in the candidate checkout. These commands repeat the
-same workloads and counts in a single series per codec. The local measurements
-above also interleaved codecs and collected separate process timings.
+For the current comparison, build the benchmark from `02a6c5a8b4` in a
+separate recursive checkout using the same profile and flags. Copy that
+executable to `target/control-hot.exe` in the candidate checkout.
 
 ```powershell
-python tools/worldgen_throughput.py $bench $resources --baseline target/control-hot.exe --passes 12 > target/paired.jsonl
+python tools/worldgen_throughput.py $bench $resources --baseline target/control-hot.exe --passes 4 > target/paired.jsonl
 python tools/worldgen_throughput.py $bench $resources --baseline target/control-hot.exe --passes 1 --seed -75814231 > target/second.jsonl
-python tools/worldgen_throughput.py $bench $resources --baseline target/control-hot.exe --passes 6 --lz4 > target/lz4.jsonl
+python tools/worldgen_throughput.py $bench $resources --baseline target/control-hot.exe --passes 4 --lz4 > target/lz4.jsonl
 ```
 
 The Python driver starts each pass and mode in a new process with a private temporary
@@ -195,6 +306,23 @@ intervals overlap and include scheduling delays. The `fused` timer covers
 noise, aquifers and the combined terrain and surface pass. The separate
 `surface` timer stays at zero for this Overworld path. `profile.generated`
 counts all terrain columns including the three outer rings.
+
+`profile.border_samples` counts eligible Perlin samples in the terrain
+context and how many came from previously generated neighbors. A masked
+request counts only the requested heights. The count excludes the separate
+climate lattice shared with biome sampling.
+For a 5×5 grid at one height, an eastern neighbor can supply five points,
+and a southern neighbor can supply four more. The sampler evaluates the
+remaining 4×4 rectangle in one bulk call. It widens that rectangle whenever
+an edge is unavailable or omits even one requested height.
+
+The worker keeps the last west face and eight north faces per eligible
+input, with at most 48 inputs and 64 vertical levels. It checks the input
+allocation, both scale bit patterns, grid shape, spacing, coordinates and
+valid heights. This runs only for built-in Perlin and smeared Perlin inputs
+and stacks made of them. The higher-level density graph still sees its
+original complete volume. Workers release the borders with their scratch
+space.
 
 ## What counts
 
@@ -225,9 +353,11 @@ batch codec the driver also requires the same compressed bytes across schedules
 and repetitions, with positions and lengths included in the digest.
 
 The streaming control advances a band of about 1,024 chunks. The linear control
-uses one terrain column per work item. A tiled job visits a 6×6 square from
-the southeast corner so a worker can reuse recent carver paths and climate
-samples. Edge jobs stop at the three-ring boundary. A feature can
+uses one terrain column per work item. Workers claim nearby tiles in reverse
+Morton order from a shared counter. This keeps more of the active workers'
+17×17 cave-origin neighborhoods in the same shared cache. A tiled job visits
+a 6×6 square from the southeast corner so a worker can reuse recent carver
+paths and noise edges. Edge jobs stop at the three-ring boundary. A feature can
 change a 3×3 area. To keep overlapping writes in the same order as the streaming
 band, each decoration job waits for its western neighbor and the job two chunks
 east in the preceding row. The western neighbor covers that dependency at the

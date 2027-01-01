@@ -1334,6 +1334,304 @@ index fc32531e..472541d4 100644
  }
  
  /// Whether this process is a dedicated server, whose tree has the dedicated
+diff --git a/crates/horizon-core/src/density/mod.rs b/crates/horizon-core/src/density/mod.rs
+index 2efd8225..31dd48d9 100644
+--- a/crates/horizon-core/src/density/mod.rs
++++ b/crates/horizon-core/src/density/mod.rs
+@@ -108,6 +108,8 @@ impl std::error::Error for SampleError {}
+ pub struct SamplerContext {
+     scratch: Vec<Vec<f32>>,
+     tiles: Option<cells::Tiles>,
++    borders: Vec<NoiseBorders>,
++    border_samples: [u64; 2],
+     cache_buffers: Vec<Vec<f32>>,
+     caches: Option<Vec<cache::CacheCell>>,
+     fields: WorldFields,
+@@ -307,6 +309,11 @@ fn take_fitting(pool: &mut Vec<Vec<f32>>, size: usize) -> Vec<f32> {
+     best.map_or_else(Vec::new, |index| pool.swap_remove(index))
+ }
+ impl SamplerContext {
++    /// Eligible and reused noise samples since this worker started.
++    pub fn border_samples(&self) -> [u64; 2] {
++        self.border_samples
++    }
++
+     /// Lends `sample` a pooled buffer of `size` values. They are whatever the last use left, so
+     /// `sample` writes every value it reads. The buffer keeps its longest length: cutting it to
+     /// each request would zero the rest again for the next longer one.
+@@ -323,9 +330,8 @@ impl SamplerContext {
+         self.scratch.push(buffer);
+         result
+     }
+-    /// Start an independent evaluation, retaining only temporary scratch buffers.
+-    /// Cached scalar/volume results and world bindings must not cross chunks or
+-    /// graphs, whose cache IDs can refer to different functions.
++    /// Reset graph-local caches and world bindings. Only scratch buffers and
++    /// world-independent borders keyed by the exact input survive a reset.
+     pub fn reset(&mut self) {
+         self.clear_caches();
+         self.fields = WorldFields::default();
+@@ -467,6 +473,7 @@ impl SamplerContext {
+     pub fn clear_scratch(&mut self) {
+         self.scratch.clear();
+         self.cache_buffers.clear();
++        self.borders = Vec::new();
+     }
+ }
+ 
+@@ -950,6 +957,150 @@ pub struct NoiseSampler {
+     pub xz_scale: f64,
+     pub y_scale: f64,
+ }
++
++// Each 16-block chunk shares the last column of its 5x5 noise grid with
++// the next chunk. A masked call only defines some levels of each column.
++#[derive(Debug, Default)]
++struct NoiseFace {
++    origin: [i32; 3],
++    valid: [u64; 5],
++    values: Vec<f32>,
++}
++
++impl NoiseFace {
++    fn covers(&self, origin: [i32; 3], height: usize, masks: &[u64], stride: usize) -> bool {
++        self.origin == origin
++            && self.values.len() == 5 * height
++            && (0..5).all(|i| masks[i * stride] & !self.valid[i] == 0)
++    }
++
++    fn store(&mut self, volume: DensityVolume, values: &[f32], masks: &[u64], stride: usize) {
++        self.origin = volume.minimum();
++        let height = volume.sizes()[1];
++        self.values.clear();
++        for i in 0..5 {
++            let column = i * stride;
++            self.values
++                .extend_from_slice(&values[column * height..][..height]);
++            self.valid[i] = masks[column];
++        }
++    }
++}
++
++// A worker moving west needs one X face and, for the next row, a short
++// window of Z faces. The weak reference keeps the identity unique without
++// keeping an old graph alive. Coordinates are always checked on a hit.
++#[derive(Debug)]
++struct NoiseBorders {
++    noise: std::sync::Weak<dyn Noise>,
++    scale: [u64; 2],
++    west: NoiseFace,
++    north: [NoiseFace; 8],
++}
++
++impl NoiseSampler {
++    fn borders<'a>(&self, cache: &'a mut Vec<NoiseBorders>) -> Option<&'a mut NoiseBorders> {
++        let scale = [self.xz_scale.to_bits(), self.y_scale.to_bits()];
++        if let Some(i) = cache.iter().position(|b| {
++            b.scale == scale && std::ptr::addr_eq(b.noise.as_ptr(), Arc::as_ptr(&self.noise))
++        }) {
++            return Some(&mut cache[i]);
++        }
++        // A custom noise's bulk implementation may depend on volume shape.
++        use crate::noise::{NoiseStack, PerlinNoise, SmearedPerlinNoise};
++        let perlin = |n: &dyn std::any::Any| n.is::<PerlinNoise>() || n.is::<SmearedPerlinNoise>();
++        let n: &dyn std::any::Any = self.noise.as_ref();
++        if !perlin(n)
++            && !n
++                .downcast_ref::<NoiseStack>()
++                .is_some_and(|s| s.layers().iter().all(|l| perlin(l.noise.as_ref())))
++        {
++            return None;
++        }
++        if cache.len() >= 48 {
++            cache.clear();
++        }
++        cache.push(NoiseBorders {
++            noise: Arc::downgrade(&self.noise),
++            scale,
++            west: NoiseFace::default(),
++            north: Default::default(),
++        });
++        cache.last_mut()
++    }
++
++    fn bulk(
++        &self,
++        context: &mut SamplerContext,
++        buffer: &mut [f32],
++        volume: DensityVolume,
++        needed: Option<&[u64]>,
++    ) -> Result<(), SampleError> {
++        check_buffer(buffer, volume)?;
++        buffer.fill(0.0);
++        let sample = |out: &mut [f32], v: DensityVolume, mask: Option<&[u64]>| match mask {
++            Some(mask) => self
++                .noise
++                .add_to_needed(out, v, self.xz_scale, self.y_scale, 1.0, mask),
++            None => self
++                .noise
++                .add_to_volume(out, v, self.xz_scale, self.y_scale, 1.0),
++        };
++        let [sx, sy, sz] = volume.sizes();
++        if sx != 5
++            || sz != 5
++            || !(2..=64).contains(&sy)
++            || volume.steps() != [4, 8, 4]
++            || needed.is_some_and(|m| m.len() != 25)
++        {
++            return Ok(sample(buffer, volume, needed)?);
++        }
++        let Some(edges) = self.borders(&mut context.borders) else {
++            return Ok(sample(buffer, volume, needed)?);
++        };
++        let [x, y, z] = volume.minimum();
++        let west = &mut edges.west;
++        let north = &mut edges.north[x.div_euclid(16) as usize % 8];
++        let all = u64::MAX >> (64 - sy);
++        let masks: [u64; 25] = std::array::from_fn(|i| needed.map_or(all, |m| m[i] & all));
++        let nx = 5 - usize::from(west.covers([volume.maximum()[0], y, z], sy, &masks[20..], 1));
++        let nz = 5 - usize::from(north.covers([x, y, volume.maximum()[2]], sy, &masks[4..], 5));
++        let fresh = DensityVolume::new(
++            [nx as i32, sy as i32, nz as i32],
++            volume.minimum(),
++            volume.steps(),
++        )?;
++        let mut compact = [0u64; 25];
++        let mask = needed.map(|_| {
++            for i in 0..nx {
++                compact[i * nz..][..nz].copy_from_slice(&masks[i * 5..][..nz]);
++            }
++            &compact[..nx * nz]
++        });
++        sample(&mut buffer[..fresh.size()], fresh, mask)?;
++        // Restore the original layout back-to-front, leaving all graph-level
++        // caches with the full volume they would have seen without reuse.
++        if nz < 5 {
++            for i in (0..nx).rev() {
++                let dst = i * 5 * sy;
++                let src = i * nz * sy;
++                buffer.copy_within(src..src + nz * sy, dst);
++                buffer[dst + nz * sy..][..sy].copy_from_slice(&north.values[i * sy..][..sy]);
++            }
++        }
++        if nx < 5 {
++            buffer[nx * 5 * sy..][..5 * sy].copy_from_slice(&west.values);
++        }
++        west.store(volume, buffer, &masks, 1);
++        north.store(volume, buffer, &masks, 5);
++        let count = |m: &[u64]| m.iter().map(|v| u64::from(v.count_ones())).sum::<u64>();
++        let total = needed.map_or(volume.size() as u64, |_| count(&masks));
++        context.border_samples[0] += total;
++        context.border_samples[1] += total - mask.map_or(fresh.size() as u64, count);
++        Ok(())
++    }
++}
++
+ impl DensitySampler for NoiseSampler {
+     fn pointwise_inputs(&self) -> Option<Vec<&Arc<dyn DensitySampler>>> {
+         Some(Vec::new())
+@@ -967,29 +1118,20 @@ impl DensitySampler for NoiseSampler {
+     }
+     fn sample_volume(
+         &self,
+-        _: &mut SamplerContext,
++        context: &mut SamplerContext,
+         buffer: &mut [f32],
+         volume: DensityVolume,
+     ) -> Result<(), SampleError> {
+-        check_buffer(buffer, volume)?;
+-        buffer.fill(0.0);
+-        Ok(self
+-            .noise
+-            .add_to_volume(buffer, volume, self.xz_scale, self.y_scale, 1.0)?)
++        self.bulk(context, buffer, volume, None)
+     }
+     fn sample_needed(
+         &self,
+-        _: &mut SamplerContext,
++        context: &mut SamplerContext,
+         buffer: &mut [f32],
+         volume: DensityVolume,
+         needed: &[u64],
+     ) -> Result<(), SampleError> {
+-        check_buffer(buffer, volume)?;
+-        buffer.fill(0.0);
+-        let (xz_scale, y_scale) = (self.xz_scale, self.y_scale);
+-        Ok(self
+-            .noise
+-            .add_to_needed(buffer, volume, xz_scale, y_scale, 1.0, needed)?)
++        self.bulk(context, buffer, volume, Some(needed))
+     }
+ }
+ 
+diff --git a/crates/horizon-core/src/density/tests.rs b/crates/horizon-core/src/density/tests.rs
+index 636f3582..61a99b8b 100644
+--- a/crates/horizon-core/src/density/tests.rs
++++ b/crates/horizon-core/src/density/tests.rs
+@@ -1,6 +1,63 @@
+ use super::*;
+ use crate::{noise::PerlinNoise, random::LegacyRandom};
+ 
++#[test]
++fn neighbouring_noise_grids_match_full_evaluation_after_partial_reads() {
++    let mut context = SamplerContext::cached();
++    for seed in [17, 81] {
++        let mut rng = LegacyRandom::new(seed);
++        let mut builder = crate::noise::NoiseStack::builder();
++        builder.add(Arc::new(PerlinNoise::new(&mut rng)), 1.0, 0.75);
++        builder.add(Arc::new(PerlinNoise::new(&mut rng)), 2.0, 0.25);
++        let noise = Arc::new(builder.build().unwrap());
++        for scale in [0.07, 0.12] {
++            let sampler = NoiseSampler {
++                noise: noise.clone(),
++                xz_scale: scale,
++                y_scale: 0.11,
++            };
++            // Both edges, a sparse request followed by a denser one, a change
++            // of height, and an adjacent grid across the scale/seed change.
++            for (x, z, rows, mask) in [
++                (0, 0, 24, None),
++                (-16, 0, 24, None),
++                (0, -16, 24, None),
++                (-16, -16, 24, None),
++                (-32, -16, 24, Some(0x55_u64)),
++                (-48, -16, 24, Some(0x55)),
++                (-64, -16, 24, Some(0xff)),
++                (-80, -16, 24, None),
++                (-96, -16, 64, None),
++                (16, 0, 24, None),
++            ] {
++                let volume = DensityVolume::new([5, rows, 5], [x, -64, z], [4, 8, 4]).unwrap();
++                let mut expected = vec![0.0; volume.size()];
++                noise
++                    .add_to_volume(&mut expected, volume, scale, 0.11, 1.0)
++                    .unwrap();
++                let mut actual = vec![f32::NAN; volume.size()];
++                context.reset();
++                let needed =
++                    std::array::from_fn::<_, 25, _>(|i| mask.map_or(u64::MAX, |m| m << (i % 5)));
++                if mask.is_some() {
++                    sampler
++                        .sample_needed(&mut context, &mut actual, volume, &needed)
++                        .unwrap();
++                } else {
++                    sampler
++                        .sample_volume(&mut context, &mut actual, volume)
++                        .unwrap();
++                }
++                for (i, (a, b)) in actual.iter().zip(&expected).enumerate() {
++                    if needed[i / rows as usize] & (1 << (i % rows as usize)) != 0 {
++                        assert_eq!(a.to_bits(), b.to_bits(), "{x},{z} sample {i}");
++                    }
++                }
++            }
++        }
++    }
++}
++
+ #[test]
+ fn clamp_rejects_invalid_bounds_after_sampling_its_input() {
+     let mut context = SamplerContext::default();
 diff --git a/crates/horizon-core/src/noise/perlin.rs b/crates/horizon-core/src/noise/perlin.rs
 index 58452ae0..0535c38d 100644
 --- a/crates/horizon-core/src/noise/perlin.rs
@@ -2464,6 +2762,21 @@ index dc4eb091..fd642ba6 100644
  #[test]
  fn closest_tie_breaking_and_overflow_matches_vanilla_across_all_isas() {
      fn vanilla_closest(cells: &Cells, y: i32) -> ([i32; 4], [usize; 4]) {
+diff --git a/crates/horizon-world/src/worldgen/generator.rs b/crates/horizon-world/src/worldgen/generator.rs
+index 86f63b0e..73747aef 100644
+--- a/crates/horizon-world/src/worldgen/generator.rs
++++ b/crates/horizon-world/src/worldgen/generator.rs
+@@ -4396,6 +4396,10 @@ impl GeneratorWorker {
+     pub fn stage_timings(&self) -> StageTimings {
+         self.state.timings
+     }
++    /// Eligible and reused interpolation lattice points for terrain generation.
++    pub fn terrain_border_samples(&self) -> [u64; 2] {
++        self.state.terrain_context.border_samples()
++    }
+     /// FEATURES status for `region[4]`. The region is a 3×3 neighborhood in
+     /// row-major order: index `(dz + 1) * 3 + (dx + 1)` around the center.
+     /// Writes may reach the neighbors, as in vanilla. Unsupported features are
 diff --git a/crates/horizon-world/src/worldgen/generator_decoration.rs b/crates/horizon-world/src/worldgen/generator_decoration.rs
 index 121e11e3..7d89a36d 100644
 --- a/crates/horizon-world/src/worldgen/generator_decoration.rs

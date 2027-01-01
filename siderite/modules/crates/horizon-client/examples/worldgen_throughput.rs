@@ -166,31 +166,50 @@ impl Bench {
         // Only independent terrain moves. Decoration still sees the same grid.
         let tile = self.tile.min(stride);
         let tiles = stride.div_ceil(tile);
-        (0..tiles * tiles).into_par_iter().for_each(|id| {
-            let left = id % tiles * tile;
-            let top = id / tiles * tile;
-            workers.with(
-                rayon::current_thread_index().unwrap_or_default(),
-                || self.terrain.worker(),
-                |worker| {
-                    for j in (top..(top + tile).min(stride)).rev() {
-                        for k in (left..(left + tile).min(stride)).rev() {
-                            let x = low - 3 + k as i32;
-                            let z = low - 3 + j as i32;
-                            let p = self.terrain.proto(worker, x, z);
-                            assert!(self.terrain.generated(&p), "generation failed at {x},{z}");
-                            *grid[j * stride + k].lock().unwrap() = Some(p);
+        // A short-lived worker team draws spatially close tiles from the
+        // same frontier, keeping shared origin caches within one neighbourhood.
+        let mut order: Vec<_> = (0..tiles * tiles).rev().collect();
+        order.sort_unstable_by_key(|&id| {
+            let (x, z) = (id % tiles, id / tiles);
+            std::cmp::Reverse((0..tiles.ilog2() + 1).fold(0usize, |v, b| {
+                v | (((x >> b) & 1) << (2 * b)) | (((z >> b) & 1) << (2 * b + 1))
+            }))
+        });
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        rayon::broadcast(|_| {
+            loop {
+                let Some(&id) = order.get(next.fetch_add(1, Ordering::Relaxed)) else {
+                    break;
+                };
+                let left = id % tiles * tile;
+                let top = id / tiles * tile;
+                workers.with(
+                    rayon::current_thread_index().unwrap_or_default(),
+                    || self.terrain.worker(),
+                    |worker| {
+                        for j in (top..(top + tile).min(stride)).rev() {
+                            for k in (left..(left + tile).min(stride)).rev() {
+                                let x = low - 3 + k as i32;
+                                let z = low - 3 + j as i32;
+                                let p = self.terrain.proto(worker, x, z);
+                                assert!(self.terrain.generated(&p), "generation failed at {x},{z}");
+                                *grid[j * stride + k].lock().unwrap() = Some(p);
+                            }
                         }
-                    }
-                },
-            );
+                    },
+                );
+            }
         });
         let proto = start.elapsed().as_secs_f64();
         let mut totals = [0.0; 5];
         let mut generated = 0;
+        let (mut eligible, mut reused) = (0, 0);
         for id in 0..rayon::current_num_threads() {
             workers.with_existing(id, |worker| {
                 let t = worker.stage_timings();
+                let [points, hits] = worker.terrain_border_samples();
+                eligible += points;
+                reused += hits;
                 generated += t.chunks;
                 for (sum, time) in
                     totals
@@ -255,7 +274,7 @@ impl Bench {
             json!({"terrain":proto,
                     "decoration":decorated-proto,"finish":finished-decorated,
                     "light":start.elapsed().as_secs_f64()-finished}),
-            json!({"tile":tile,"generated":generated,"terrain_worker_s":{
+            json!({"tile":tile,"generated":generated,"border_samples":{"eligible":eligible,"reused":reused},"terrain_worker_s":{
                 "biomes":biomes,"structures":structures,"fused":fused,"surface":surface,"carvers":carvers}}),
         )
     }
@@ -432,10 +451,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = std::env::args().skip(1);
     let root = PathBuf::from(
         args.next()
-            .ok_or("worldgen_throughput RESOURCES [WORKERS] [--smoke] [--stream] [--lz4] [--tile N] [--seed N]")?,
+            .ok_or("worldgen_throughput RESOURCES [WORKERS] [--smoke | --horizonx] [--stream] [--lz4] [--tile N] [--seed N]")?,
     );
     let workers: usize = args.next().as_deref().unwrap_or("16").parse()?;
     let (mut smoke, mut stream) = (false, false);
+    let mut horizonx = false;
     let mut codec = Compression::Zlib;
     let mut tile = 6;
     let mut seed = SEED;
@@ -444,10 +464,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "--tile" => tile = args.next().ok_or("missing tile size")?.parse()?,
             "--seed" => seed = args.next().ok_or("missing seed")?.parse()?,
             "--smoke" => smoke = true,
+            "--horizonx" => horizonx = true,
             "--stream" => stream = true,
             "--lz4" => codec = Compression::Lz4,
             _ => return Err(format!("unknown argument {arg}").into()),
         }
+    }
+    if smoke && horizonx {
+        return Err("choose either --smoke or --horizonx".into());
     }
     if workers == 0 || tile == 0 {
         return Err("expected positive worker count and tile size".into());
@@ -504,7 +528,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         biomes,
         streaming,
     };
-    bench.run(0, if smoke { 4 } else { 64 })?;
-    bench.run(1_000_000, if smoke { 8 } else { 128 })?;
+    // The historical server comparison included the positive boundary.
+    let (near, far) = if smoke {
+        (4, 8)
+    } else if horizonx {
+        (65, 129)
+    } else {
+        (64, 128)
+    };
+    bench.run(0, near)?;
+    bench.run(1_000_000, far)?;
     Ok(())
 }

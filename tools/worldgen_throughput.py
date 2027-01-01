@@ -11,7 +11,7 @@ import sys
 import tempfile
 
 
-def measure(binary, resources, workers, mode, smoke, tile=6, seed=None):
+def measure(binary, resources, workers, mode, smoke, tile=6, seed=None, horizonx=False):
     with tempfile.TemporaryDirectory(prefix="siderite-worldgen-") as scratch:
         env = os.environ.copy()
         for key in ("HORIZON_HOME", "HORIZON_LAUNCHER_HOME", "XDG_DATA_HOME",
@@ -34,9 +34,11 @@ def measure(binary, resources, workers, mode, smoke, tile=6, seed=None):
             command.extend(("--seed", str(seed)))
         if smoke:
             command.append("--smoke")
+        if horizonx:
+            command.append("--horizonx")
         output = subprocess.check_output(command, cwd=scratch, env=env, text=True)
     results = [json.loads(line) for line in output.splitlines()]
-    expected = [16, 64] if smoke else [4096, 16384]
+    expected = [16, 64] if smoke else [4225, 16641] if horizonx else [4096, 16384]
     if [row["verified"] for row in results] != expected:
         raise ValueError(f"Expected {expected} verified chunks for {mode}")
     for row, center in zip(results, (0, 1_000_000)):
@@ -64,7 +66,10 @@ def main():
     parser.add_argument("resources", type=Path)
     parser.add_argument("--passes", type=int, default=3)
     parser.add_argument("--workers", type=int, default=16)
-    parser.add_argument("--smoke", action="store_true")
+    area = parser.add_mutually_exclusive_group()
+    area.add_argument("--smoke", action="store_true")
+    area.add_argument("--horizonx", action="store_true",
+                      help="use the December 19 HorizonX squares (65 and 129 chunks per side)")
     comparison = parser.add_mutually_exclusive_group()
     comparison.add_argument("--compare", action="store_true",
                             help="also measure linear terrain scheduling and tiled LZ4")
@@ -100,7 +105,8 @@ def main():
         offset = i % len(cases)
         for case, exe, mode in cases[offset:] + cases[:offset]:
             print(f"Pass {i+1}/{args.passes} {case}", file=sys.stderr, flush=True)
-            rows = measure(exe, resources, args.workers, mode, args.smoke, args.tile, args.seed)
+            rows = measure(exe, resources, args.workers, mode, args.smoke, args.tile, args.seed,
+                           args.horizonx)
             if binary_digest(exe) != digests[exe]:
                 sys.exit(f"Executable changed during benchmark for {case} pass {i+1}")
             for row in rows:
