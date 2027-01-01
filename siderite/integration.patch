@@ -451,7 +451,7 @@ index 4fa1c07d..dfee4f35 100644
              let end = self.now_ns() + took;
              self.manager.end_tick_work(end);
 diff --git a/crates/horizon-client/src/game.rs b/crates/horizon-client/src/game.rs
-index 01485575..56ba22d7 100644
+index 01485575..707b49a3 100644
 --- a/crates/horizon-client/src/game.rs
 +++ b/crates/horizon-client/src/game.rs
 @@ -1828,6 +1828,7 @@ struct Game<'a> {
@@ -462,7 +462,94 @@ index 01485575..56ba22d7 100644
      applied_modifiers: Vec<(String, String)>,
      /// `apply_equipment` has run for the player in place: its equipment
      /// modifiers (an empty set included, e.g. only a broken stack worn) are
-@@ -12660,6 +12661,7 @@ impl<'a> Game<'a> {
+@@ -3971,7 +3972,17 @@ impl Game<'_> {
+         self.terrain_tiers
+             .tick(self.ticks, &mut self.world.chunks, reach, swaps);
+     }
++    /// Siderite dedicated servers use per-player loading rather than eagerly
++    /// generating the configured maximum around everyone. The environment
++    /// opt-out preserves the upstream behavior for compatibility and A/B tests.
++    fn adaptive_chunk_loading(&self) -> bool {
++        static ENABLED: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
++            std::env::var_os("SIDERITE_ADAPTIVE_VIEW_DISTANCE").is_none_or(|v| v != "0")
++        });
++        self.is_dedicated_server() && *ENABLED
++    }
+     fn update_chunk_tickets(&mut self) {
++        let adaptive = self.adaptive_chunk_loading();
+         let rule = self
+             .ui
+             .rules
+@@ -3979,6 +3990,7 @@ impl Game<'_> {
+         let view_distance = self.settings.render_distance.clamp(2, 32);
+         let mut viewed = self.viewed_tickets();
+         let mut players = Vec::new();
++        let mut player_views = Vec::new();
+         // Even a skipped spectator must keep the headless tick-everywhere fallback off.
+         let mut any_player = self.player.is_some();
+         if let Some(host) = &mut self.lan {
+@@ -3993,15 +4005,23 @@ impl Game<'_> {
+                 any_player = true;
+                 // A mod's view centre supplements the player's own ticket.
+                 let centers = std::iter::once(guest.ticket_chunk()).chain(guest.view_center);
++                let radius = if adaptive {
++                    host.hub.player_loading_distance(guest)
++                } else {
++                    view_distance
++                };
+                 if host.staff_vanished(guest.uuid) {
+                     viewed.extend(centers.map(|center| {
+                         horizon_client::ticket_levels::ViewedTicket {
+                             center,
+-                            radius: view_distance + 1,
++                            radius: radius + 1,
+                             ticking: false,
+                         }
+                     }));
+                 } else if game_mode::loads_chunks(rule, guest.spectator()) {
++                    if adaptive {
++                        player_views.extend(centers.clone().map(|center| (center, radius)));
++                    }
+                     players.extend(centers);
+                 }
+             }
+@@ -4010,10 +4030,25 @@ impl Game<'_> {
+             && !self.acting_view_only()
+             && game_mode::loads_chunks(rule, self.spectator())
+         {
+-            players.push((
++            let center = (
+                 (p.position.x.floor() as i32) >> 4,
+                 (p.position.z.floor() as i32) >> 4,
+-            ));
++            );
++            players.push(center);
++            // A guest temporarily occupying the local slot can have a newer
++            // centre than its hub row. Use that same guest's loading radius;
++            // a real local fixture without a guest keeps the configured view.
++            if adaptive {
++                let radius = self
++                    .lan
++                    .as_ref()
++                    .and_then(|host| {
++                        let guest = host.hub.guest(self.lan_acting?)?;
++                        Some(host.hub.player_loading_distance(guest))
++                    })
++                    .unwrap_or(view_distance);
++                player_views.push((center, radius));
++            }
+         }
+         let sources = (!self.options.execution_role.is_client() || any_player).then(|| {
+             let mut forced = Vec::with_capacity(self.streaming.forced.len());
+@@ -4041,6 +4076,7 @@ impl Game<'_> {
+             }
+             horizon_client::ticket_levels::Sources {
+                 players,
++                player_views: adaptive.then_some(player_views),
+                 forced,
+                 compact,
+                 // Filled from the `PORTAL` tickets by `update`.
+@@ -12660,6 +12696,7 @@ impl<'a> Game<'a> {
              // `computeNextAutosaveInterval` at the clock's 20 ticks a second.
              ticks_until_autosave: 6000,
              autosave_failures: 0,
@@ -719,7 +806,7 @@ index 65e34bc1..8831fb0b 100644
  
  #[cfg(test)]
 diff --git a/crates/horizon-client/src/game/interface/dedicated/mod.rs b/crates/horizon-client/src/game/interface/dedicated/mod.rs
-index 12f19e99..4759a3d4 100644
+index 12f19e99..eaf255a8 100644
 --- a/crates/horizon-client/src/game/interface/dedicated/mod.rs
 +++ b/crates/horizon-client/src/game/interface/dedicated/mod.rs
 @@ -45,6 +45,7 @@ mod missing_mods;
@@ -775,6 +862,134 @@ index 12f19e99..4759a3d4 100644
                  self.finish_perf_capture(&mut state, StopReason::Normal);
              }
              self.serve_perf_requests(&mut state);
+@@ -3605,26 +3628,29 @@ impl Game<'_> {
+         horizon_threads::release_everywhere();
+     }
+ 
+-    /// The first loading guest chunk in the level in place, if any.
+-    fn loading_guest_chunk(&self) -> Option<(i32, i32)> {
++    /// The first loading guest's chunk and generation radius in this level.
++    fn loading_guest_area(&self) -> Option<((i32, i32), i32)> {
+         let rule = self
+             .ui
+             .rules
+             .bool_at(horizon_client::gamerules::vanilla::SPECTATORS_GENERATE_CHUNKS);
+         self.lan.as_ref().and_then(|h| {
+-            // A held player (arriving from another server) is sent the level too, so it
+-            // holds the world loaded around it as a placed player does.
+-            h.loading_chunks(rule).next()
++            // A held player (arriving from another server) needs its terrain too.
++            h.loading_areas(rule, self.adaptive_chunk_loading()).next()
+         })
+     }
+ 
+-    /// Streaming radius for the level in place on a dedicated server: `-1` while
+-    /// nobody is loading chunks in this level, `settings.render_distance` once someone is.
++    /// The primary stream cannot keep the old server-wide circle around the
++    /// first guest: its own area has the same radius as the extra squares.
++    /// No guest keeps the primary stream disabled on a dedicated server.
+     pub(super) fn dedicated_streaming_radius(&self) -> i32 {
++        let guest = self.loading_guest_area();
+         streaming_radius(
+             self.is_dedicated_server(),
+-            self.loading_guest_chunk().is_some(),
+-            self.settings.render_distance,
++            guest.is_some(),
++            guest
++                .filter(|_| self.adaptive_chunk_loading())
++                .map_or(self.settings.render_distance, |(_, radius)| radius),
+         )
+     }
+ 
+@@ -3632,16 +3658,18 @@ impl Game<'_> {
+     /// nobody is online a dedicated server keeps none (vanilla has no spawn
+     /// ticket), an integrated one the spawn chunk's.
+     pub(super) fn update_dedicated_streaming(&mut self) {
+-        let guest = self.loading_guest_chunk();
++        let guest = self.loading_guest_area();
+         self.streaming.radius = streaming_radius(
+             self.is_dedicated_server(),
+             guest.is_some(),
+-            self.settings.render_distance,
++            guest
++                .filter(|_| self.adaptive_chunk_loading())
++                .map_or(self.settings.render_distance, |(_, radius)| radius),
+         );
+         let spawn = self
+             .spawn
+             .map(|s| ((s.x.floor() as i32) >> 4, (s.z.floor() as i32) >> 4));
+-        if let Some(c) = guest.or(spawn) {
++        if let Some(c) = guest.map(|(chunk, _)| chunk).or(spawn) {
+             self.streaming.center = c;
+         }
+     }
+@@ -5057,6 +5085,66 @@ mod tests {
+         assert_eq!(radius_for(&hub), 12);
+     }
+ 
++    #[test]
++    #[ignore = "daily"]
++    fn siderite_adaptive_loading_keeps_primary_extras_and_tickets_in_sync() {
++        use crate::game::execution_role::ExecutionRole;
++        use horizon_client::ticket_levels::{ENTITY_TICKING, FULL, UNLOADED};
++        crate::game::native_guest_turn_tests::with_guests(|game| {
++            game.options.execution_role = ExecutionRole::DedicatedServer;
++            game.player = None;
++            game.settings.render_distance = 32;
++            game.settings.simulation_distance = 10;
++            let hub = &mut game.lan.as_mut().unwrap().hub;
++            hub.set_view_distance(32);
++            hub.set_simulation_distance(10);
++            hub.update_guest(12, |g| {
++                g.info.view_distance = 8;
++                g.view_distance = 8;
++            })
++            .unwrap();
++            hub.update_guest(13, |g| {
++                g.info.view_distance = 24;
++                g.view_distance = 24;
++                g.accept_move([800.0, 64.0, 0.0]);
++            })
++            .unwrap();
++            game.update_dedicated_streaming();
++            game.lan_update_streaming();
++            game.update_chunk_tickets();
++            assert_eq!(game.streaming.center, (0, 0));
++            assert_eq!(game.streaming.radius, 10);
++            assert!(game.streaming.extra.contains(&((0, 0), 11)));
++            assert!(game.streaming.extra.contains(&((50, 0), 25)));
++            assert_eq!(game.tickets.loading_level(-12, 0), FULL);
++            assert_eq!(game.tickets.loading_level(-13, 0), UNLOADED);
++            assert_eq!(game.tickets.loading_level(76, 0), FULL);
++            assert!(game.tickets.levels().entity_ticking(10, 0));
++            // The first player can raise its view and the other can move
++            // independently without falling back to the configured 32.
++            let hub = &mut game.lan.as_mut().unwrap().hub;
++            hub.update_guest(12, |g| g.view_distance = 16).unwrap();
++            hub.update_guest(13, |g| {
++                g.view_distance = 8;
++                g.accept_move([160.0, 64.0, 0.0]);
++            })
++            .unwrap();
++            game.update_dedicated_streaming();
++            game.lan_update_streaming();
++            game.streaming.set_forced(100, 0, true);
++            game.update_chunk_tickets();
++            assert_eq!(game.streaming.radius, 16);
++            assert!(game.streaming.extra.contains(&((0, 0), 17)));
++            assert!(game.streaming.extra.contains(&((10, 0), 11)));
++            assert!(!game.streaming.extra.contains(&((50, 0), 25)));
++            assert_eq!(game.tickets.loading_level(-18, 0), FULL);
++            assert_eq!(game.tickets.loading_level(-19, 0), UNLOADED);
++            assert_eq!(game.tickets.loading_level(76, 0), UNLOADED);
++            assert_eq!(game.tickets.loading_level(100, 0), ENTITY_TICKING);
++            assert!(game.tickets.levels().entity_ticking(100, 0));
++        });
++    }
++
+     #[test]
+     #[ignore = "daily"]
+     fn integrated_server_streaming_radius_follows_view_distance_changes() {
 diff --git a/crates/horizon-client/src/game/mobs/creatures/mod.rs b/crates/horizon-client/src/game/mobs/creatures/mod.rs
 index 2c9a78e3..40e04eb8 100644
 --- a/crates/horizon-client/src/game/mobs/creatures/mod.rs
@@ -858,6 +1073,66 @@ index 2c9a78e3..40e04eb8 100644
          let mut events = std::mem::take(&mut self.creatures.event_buf);
          events.clear();
          let passenger_objects = self.retained_passenger_snapshot(uuid);
+diff --git a/crates/horizon-client/src/game/network/lan/mod.rs b/crates/horizon-client/src/game/network/lan/mod.rs
+index f538fd98..6b024983 100644
+--- a/crates/horizon-client/src/game/network/lan/mod.rs
++++ b/crates/horizon-client/src/game/network/lan/mod.rs
+@@ -4591,21 +4591,19 @@ impl Game<'_> {
+         let Some(host) = self.lan.as_ref() else {
+             return;
+         };
+-        // DistanceManager.PlayerTicketTracker: every chunk within the server's view distance
+-        // (Chebyshev) of a player holds a PLAYER_LOADING ticket at the entity-ticking level (31),
+-        // whatever the player asked for; levels rise by one a chunk, so FULL (33) reaches two
+-        // chunks past it. An extra area finishes its chunks out to its radius + 1. That covers what
+-        // the player tracks (`ChunkTrackingView`, within its view distance + 1) and those chunks'
+-        // lit neighbours. The viewed areas (arismoko/horizon#3716) are squares of their own.
+-        let radius = host.hub.config.view_distance + 1;
++        // The extra area finishes its chunks out to its radius + 1. Keep the
++        // tracking view and its lit neighbours, including the simulation
++        // footprint. Integrated/LAN servers and the opt-out still use the
++        // server-wide vanilla radius. Viewed areas keep their own squares.
++        let adaptive = self.adaptive_chunk_loading();
+         let rule = self
+             .ui
+             .rules
+             .bool_at(horizon_client::gamerules::vanilla::SPECTATORS_GENERATE_CHUNKS);
+         // The held players are sent the level, so their chunks are kept as the placed ones'.
+         self.streaming.extra = host
+-            .loading_chunks(rule)
+-            .map(|chunk| (chunk, radius))
++            .loading_areas(rule, adaptive)
++            .map(|(chunk, radius)| (chunk, radius + 1))
+             .chain(
+                 self.arrival_chunks(self.dim)
+                     .into_iter()
+diff --git a/crates/horizon-client/src/game/network/lan/viewed_areas.rs b/crates/horizon-client/src/game/network/lan/viewed_areas.rs
+index 9272c392..43763b63 100644
+--- a/crates/horizon-client/src/game/network/lan/viewed_areas.rs
++++ b/crates/horizon-client/src/game/network/lan/viewed_areas.rs
+@@ -11,10 +11,18 @@ impl LanHost {
+     }
+ 
+     /// Staff observers stream their view even when ordinary spectators cannot generate chunks.
+-    pub(in crate::game) fn loading_chunks(&self, rule: bool) -> impl Iterator<Item = (i32, i32)> {
+-        self.hub.loading_chunks(move |g| {
+-            crate::game::game_mode::loads_chunks(rule, g.spectator()) || self.staff_vanished(g.uuid)
+-        })
++    pub(in crate::game) fn loading_areas(
++        &self,
++        rule: bool,
++        adaptive: bool,
++    ) -> impl Iterator<Item = ((i32, i32), i32)> {
++        self.hub.loading_areas(
++            move |g| {
++                crate::game::game_mode::loads_chunks(rule, g.spectator())
++                    || self.staff_vanished(g.uuid)
++            },
++            adaptive,
++        )
+     }
+ }
+ 
 diff --git a/crates/horizon-client/src/game/network/lan_actions/movement.rs b/crates/horizon-client/src/game/network/lan_actions/movement.rs
 index cd79d068..8c1314bd 100644
 --- a/crates/horizon-client/src/game/network/lan_actions/movement.rs
@@ -1074,7 +1349,7 @@ index 93987bd4..d2895a8c 100644
      fn integer_bounds_and_entity_flags() {
          let p: Value = serde_json::from_str(r#"{"min": 1, "max": 1000}"#).unwrap();
 diff --git a/crates/horizon-client/src/lan/hub.rs b/crates/horizon-client/src/lan/hub.rs
-index 9d75fe51..b23f317c 100644
+index 9d75fe51..a248672f 100644
 --- a/crates/horizon-client/src/lan/hub.rs
 +++ b/crates/horizon-client/src/lan/hub.rs
 @@ -551,6 +551,11 @@ pub struct Hub {
@@ -1098,7 +1373,48 @@ index 9d75fe51..b23f317c 100644
              entity_colliders: Vec::new(),
              solids: Default::default(),
              lids: Default::default(),
-@@ -3526,6 +3533,16 @@ impl Hub {
+@@ -2020,11 +2027,38 @@ impl Hub {
+         &self,
+         loads: impl Fn(&Guest) -> bool,
+     ) -> impl Iterator<Item = (i32, i32)> {
++        self.loading_areas(loads, false).map(|(chunk, _)| chunk)
++    }
++    /// Siderite's dedicated loading distance: the client's current (or mod-set)
++    /// view and enough terrain for the configured simulation distance. The
++    /// configured server view is still the upper bound. The far ring is not
++    /// used here: it can only send saved terrain, not request generation.
++    pub fn player_loading_distance(&self, g: &Guest) -> i32 {
++        let max = self.config.view_distance.clamp(2, 32);
++        g.view_distance
++            .clamp(2, max)
++            .max(self.config.simulation_distance.clamp(0, max))
++    }
++    /// The generated terrain squares, before the streamer adds its lighting
++    /// margin. Held players and alternate view centres use the same policy.
++    pub fn loading_areas(
++        &self,
++        loads: impl Fn(&Guest) -> bool,
++        adaptive: bool,
++    ) -> impl Iterator<Item = ((i32, i32), i32)> {
+         self.guests
+             .simulation_iter()
+             .filter(move |g| self.watches(g) && loads(g))
+-            // A mod's view centre loads as the player's chunk does; the player's own stays loaded.
+-            .flat_map(|g| std::iter::once(g.chunk()).chain(g.view_center))
++            .flat_map(move |g| {
++                let radius = if adaptive {
++                    self.player_loading_distance(g)
++                } else {
++                    self.config.view_distance
++                };
++                std::iter::once(g.chunk())
++                    .chain(g.view_center)
++                    .map(move |chunk| (chunk, radius))
++            })
+     }
+     /// `PlayerList.broadcastAll(packet, dimension)`: the players in the level in place.
+     pub fn broadcast_level(&self, packet: &C) {
+@@ -3526,6 +3560,16 @@ impl Hub {
      /// packets queued for its own level's pass.
      pub fn poll(&mut self, ctx: &mut TickCtx) -> Vec<HostEvent> {
          self.ticks += 1;
@@ -1115,7 +1431,7 @@ index 9d75fe51..b23f317c 100644
          // A player back from a region: a region's own hub is told in `copy_region_settings`.
          self.tell_missed_distances();
          self.end_refreshes();
-@@ -7141,6 +7158,7 @@ impl Hub {
+@@ -7141,6 +7185,7 @@ impl Hub {
          ctx: &TickCtx,
          events: &mut Vec<HostEvent>,
      ) {
@@ -1123,7 +1439,7 @@ index 9d75fe51..b23f317c 100644
          let (frozen, (check, elytra_check)) = (self.ticking.1, self.movement_checks);
          let loop_context = &self.loop_context;
          let to = [
-@@ -7179,7 +7197,17 @@ impl Hub {
+@@ -7179,7 +7224,17 @@ impl Hub {
                  g.received_moves += 1;
                  let mut packets = g.received_moves - g.known_moves;
                  if packets > 5 {
@@ -1142,6 +1458,37 @@ index 9d75fe51..b23f317c 100644
                  }
                  // shouldCheckPlayerMovement (never the single-player owner).
                  if !owner && check && (!g.fall_flying || elytra_check) {
+diff --git a/crates/horizon-client/src/lan/hub/far_tests.rs b/crates/horizon-client/src/lan/hub/far_tests.rs
+index bf80983d..deaa4cd2 100644
+--- a/crates/horizon-client/src/lan/hub/far_tests.rs
++++ b/crates/horizon-client/src/lan/hub/far_tests.rs
+@@ -409,3 +409,26 @@ fn a_busy_server_sends_no_one_more_than_64_columns_a_tick() {
+         assert_eq!(batch.far.len(), sent, "time to spare: {spare}");
+     }
+ }
++
++#[test]
++fn siderite_adaptive_loading_leaves_the_far_ring_saved_only() {
++    let (mut hub, _rx) = far_hub(|_, _| None);
++    hub.set_simulation_distance(4);
++    // Requested 24, server maximum 8, optional saved-only ring reaches 24.
++    assert_eq!(hub.reach(&hub.guests[0]), 24);
++    assert_eq!(hub.chunk_radius(), 24);
++    assert_eq!(
++        hub.loading_areas(|_| true, true).collect::<Vec<_>>(),
++        [((0, 0), 8)]
++    );
++    // No far reader is consulted by the live-generation policy.
++    hub.guests.update(0, |g| {
++        g.view_distance = 4;
++        g.info.view_distance = 4;
++    });
++    assert_eq!(hub.reach(&hub.guests[0]), 4);
++    assert_eq!(
++        hub.loading_areas(|_| true, true).collect::<Vec<_>>(),
++        [((0, 0), 4)]
++    );
++}
 diff --git a/crates/horizon-client/src/lan/hub/move_collision.rs b/crates/horizon-client/src/lan/hub/move_collision.rs
 index 3474ed1f..0110e6d9 100644
 --- a/crates/horizon-client/src/lan/hub/move_collision.rs
@@ -1196,6 +1543,56 @@ index 936f54b0..d1b098e3 100644
          });
          let mut events = Vec::new();
          hub.position_change(
+diff --git a/crates/horizon-client/src/lan/hub/tests/live_distance_tests.rs b/crates/horizon-client/src/lan/hub/tests/live_distance_tests.rs
+index be8b799e..0df31d47 100644
+--- a/crates/horizon-client/src/lan/hub/tests/live_distance_tests.rs
++++ b/crates/horizon-client/src/lan/hub/tests/live_distance_tests.rs
+@@ -71,3 +71,45 @@ fn a_player_moving_between_hubs_during_a_change_is_told_on_arrival() {
+     assert_eq!(told(&rx), (vec![7], vec![]));
+     assert_eq!(server.guests[0].view_distance, 7);
+ }
++
++#[test]
++fn siderite_adaptive_loading_respects_client_simulation_and_server_limits() {
++    let (mut hub, _rx) = hub_with_a_guest();
++    hub.set_view_distance(32);
++    hub.set_simulation_distance(10);
++    hub.guests.update(0, |g| {
++        g.info.view_distance = 8;
++        g.view_distance = 8;
++        g.view_center = Some((50, 0));
++    });
++    let generation = |hub: &Hub| hub.loading_areas(|_| true, true).collect::<Vec<_>>();
++    assert_eq!(generation(&hub), vec![((0, 0), 10), ((50, 0), 10)]);
++    // Opt-out still generates the old server-wide squares.
++    assert_eq!(
++        hub.loading_areas(|_| true, false).collect::<Vec<_>>(),
++        vec![((0, 0), 32), ((50, 0), 32)]
++    );
++    hub.guests.update(0, |g| {
++        g.view_center = None;
++        g.inbox.push_back(crate::lan::guest::InboxItem::Packet(
++            horizon_protocol::packets::play::Serverbound::ClientInformation(
++                horizon_protocol::packets::configuration::ClientInformation::new(24),
++            ),
++            None,
++        ));
++    });
++    let mut world = World::new(horizon_world::registry::BlockStateId(0), 0);
++    let mut next_entity = 2;
++    let border = crate::worldborder::WorldBorder::default();
++    drop(hub.drain_packets(&mut make_ctx(&mut world, &mut next_entity, &border)));
++    assert_eq!(generation(&hub), vec![((0, 0), 24)]);
++    hub.guests.update(0, |g| {
++        g.accept_move([160.0, 64.0, 0.0]);
++    });
++    assert_eq!(generation(&hub), vec![((10, 0), 24)]);
++    // A configured reduction caps even a higher requested simulation radius.
++    hub.set_view_distance(6);
++    assert_eq!(generation(&hub), vec![((10, 0), 6)]);
++    hub.set_dimension("minecraft:the_nether");
++    assert!(generation(&hub).is_empty());
++}
 diff --git a/crates/horizon-client/src/motion.rs b/crates/horizon-client/src/motion.rs
 index a2592acc..cff3b4f3 100644
 --- a/crates/horizon-client/src/motion.rs
@@ -1263,6 +1660,341 @@ index 23e9a1b6..8babb203 100644
  
  impl SaveDir {
      pub(super) fn encoding_for_save_later(
+diff --git a/crates/horizon-client/src/ticket_levels.rs b/crates/horizon-client/src/ticket_levels.rs
+index dc76ee22..3c5fb25f 100644
+--- a/crates/horizon-client/src/ticket_levels.rs
++++ b/crates/horizon-client/src/ticket_levels.rs
+@@ -33,7 +33,9 @@
+ //!   `shouldTickBlocksAt`, `LevelChunk.isTicking`).
+ //!
+ //! Whoever the players are (the local player, LAN guests, a dedicated
+-//! server's players), they count the same.
++//! server's players), they count the same on the simulation track. Siderite's
++//! adaptive dedicated mode supplies a separate loading radius per player,
++//! always keeping the original simulation footprint.
+ //!
+ //! On a level with a chunk alias (`horizon_core::chunk_alias`) the tickets propagate where they
+ //! were placed, as on any level, and each stored chunk then takes the lowest level of the
+@@ -90,6 +92,10 @@ const ARENA_LEVEL: i32 = FULL as i32 - ARENA_RADIUS;
+ #[derive(Clone, Debug, Default, PartialEq, Eq)]
+ pub struct Sources {
+     pub players: Vec<(i32, i32)>,
++    /// Per-player loading-only squares for Siderite's adaptive dedicated view,
++    /// replacing the uniform loading radius when Some. The original configured
++    /// `view_distance` still participates in the independent simulation track.
++    pub player_views: Option<Vec<((i32, i32), i32)>>,
+     pub forced: Vec<(i32, i32)>,
+     /// Compact mod chunk-loader tickets: exact `ENTITY_TICKING` square plus a
+     /// 1-chunk `FULL` loaded-only border, skipping the `BLOCK_TICKING` ring.
+@@ -546,6 +552,15 @@ impl Tiled {
+         for &p in &s.players {
+             map.add(p, reach, i32::from(ENTITY_TICKING), view, sim);
+         }
++        for &(center, radius) in s.player_views.as_deref().unwrap_or_default() {
++            let radius = radius.clamp(0, 32);
++            map.add_with(center, radius + 1 + i32::from(recording), |d| {
++                (
++                    i32::from(ENTITY_TICKING) + (d - radius).max(0),
++                    i32::from(UNLOADED),
++                )
++            });
++        }
+         for &p in &s.forced {
+             map.add(
+                 p,
+@@ -803,6 +818,7 @@ impl ChunkTickets {
+             && next.view_distance == old.view_distance
+             && next.simulation_distance == old.simulation_distance
+             && next.players == old.players
++            && next.player_views == old.player_views
+             && next.forced == old.forced
+             && next.compact == old.compact
+             && next.dragon == old.dragon
+@@ -815,6 +831,10 @@ impl ChunkTickets {
+         if let Some(s) = sources.as_mut() {
+             s.players.sort_unstable();
+             s.players.dedup();
++            if let Some(views) = &mut s.player_views {
++                views.sort_unstable();
++                views.dedup();
++            }
+             s.forced.sort_unstable();
+             s.compact.sort_unstable();
+             s.compact.dedup();
+@@ -1332,7 +1352,15 @@ fn reach(s: &Sources, recording: bool) -> (i32, i32, i32) {
+     let player_sim = (i32::from(ENTITY_TICKING) - simulation).max(0);
+     let reach = (view + 1 + i32::from(recording))
+         .max(i32::from(BLOCK_TICKING) + i32::from(recording) - player_sim);
+-    (view, player_sim, reach)
++    if s.player_views.is_some() {
++        // The separate field provides loading. Preserve the *entire* original
++        // simulation level map, including a FULL ring where the original
++        // configured view kept it (terrain packing uses that level). Strengths
++        // beyond the simulation FULL ring would only produce UNLOADED.
++        (0, player_sim, reach.min(i32::from(FULL) - player_sim))
++    } else {
++        (view, player_sim, reach)
++    }
+ }
+ 
+ /// The box that holds every chunk a ticket gives a level of `FULL` or lower,
+@@ -1343,6 +1371,13 @@ fn source_box(s: &Sources, spawn: &[(i32, i32)], recording: bool) -> Option<(i64
+         .players
+         .iter()
+         .map(|&p| (p, reach))
++        .chain(
++            s.player_views
++                .as_deref()
++                .unwrap_or_default()
++                .iter()
++                .map(|&(p, r)| (p, r.clamp(0, 32) + 1 + i32::from(recording))),
++        )
+         .chain(s.forced.iter().map(|&f| (f, 1 + i32::from(recording))))
+         .chain(s.compact.iter().map(|t| (t.center, t.reach())))
+         .chain(
+@@ -1406,6 +1441,20 @@ fn compute(s: &Sources, recording: bool) -> Map {
+             }
+         }
+     }
++    for &((px, pz), radius) in s.player_views.as_deref().unwrap_or_default() {
++        let radius = radius.clamp(0, 32);
++        let r = radius + 1 + i32::from(recording);
++        for dz in -r..=r {
++            for dx in -r..=r {
++                lower(
++                    px + dx,
++                    pz + dz,
++                    i32::from(ENTITY_TICKING) + (dx.abs().max(dz.abs()) - radius).max(0),
++                    i32::from(UNLOADED),
++                );
++            }
++        }
++    }
+     for &(fx, fz) in &s.forced {
+         for dz in -(1 + i32::from(recording))..=1 + i32::from(recording) {
+             for dx in -(1 + i32::from(recording))..=1 + i32::from(recording) {
+@@ -1482,6 +1531,19 @@ fn compute_sparse(s: &Sources) -> FxHashMap<(i32, i32), (u8, u8)> {
+             }
+         }
+     }
++    for &((px, pz), radius) in s.player_views.as_deref().unwrap_or_default() {
++        let radius = radius.clamp(0, 32);
++        let r = radius + 1 + i32::from(recording);
++        for dz in -r..=r {
++            for dx in -r..=r {
++                lower(
++                    (px + dx, pz + dz),
++                    i32::from(ENTITY_TICKING) + (dx.abs().max(dz.abs()) - radius).max(0),
++                    i32::from(UNLOADED),
++                );
++            }
++        }
++    }
+     for &(fx, fz) in &s.forced {
+         for dz in -(1 + i32::from(recording))..=1 + i32::from(recording) {
+             for dx in -(1 + i32::from(recording))..=1 + i32::from(recording) {
+diff --git a/crates/horizon-client/src/ticket_levels/field.rs b/crates/horizon-client/src/ticket_levels/field.rs
+index b3da9716..9869e354 100644
+--- a/crates/horizon-client/src/ticket_levels/field.rs
++++ b/crates/horizon-client/src/ticket_levels/field.rs
+@@ -1,6 +1,6 @@
+ //! The levels kept up to date as tickets come, go and move, instead of rebuilt from every ticket.
+ //!
+-//! Each chunk holds three strengths, each the largest of `source - distance` over its field's
++//! Each chunk holds four strengths, each the largest of `source - distance` over its field's
+ //! sources, spread one chunk at a time to the eight neighbours:
+ //! - the players' field: every player's chunk is a source of `reach + 1`, so a chunk's strength
+ //!   says how far the nearest player is, and both of a player's levels follow from that distance
+@@ -11,7 +11,11 @@
+ //!   every chunk of it: the nearest of them is the distance past the square that the area's level
+ //!   rises by;
+ //! - the loading-only field: a `PLAYER_SPAWN` ticket spreads like a portal but cannot lower the
+-//!   simulation level.
++//!   simulation level;
++//! - the adaptive loading field: a player's source is its loading radius + 3,
++//!   so strength >= 3 means level 31, then 32/33 at the outer rings. Unlike
++//!   the uniform player field, differently sized views can overlap without
++//!   changing the independent simulation distance.
+ //!
+ //! A viewed `Loaded` area is `FULL` over its square and nothing past it: each chunk counts the
+ //! ones over it.
+@@ -30,7 +34,8 @@ use crate::fast_hash::FxHashMap;
+ const PLAYER: usize = 0;
+ const OTHER: usize = 1;
+ const LOADING_ONLY: usize = 2;
+-const FIELDS: usize = 3;
++const ADAPTIVE_LOADING: usize = 3;
++const FIELDS: usize = 4;
+ /// Strengths are below this: a player's is at most `reach + 1` (35), another ticket's at most
+ /// `UNLOADED` (34).
+ const BUCKETS: usize = 64;
+@@ -175,6 +180,9 @@ impl Params {
+             sim = sim.min(level);
+         }
+         loading = loading.min(i32::from(UNLOADED - c.strength[LOADING_ONLY]));
++        loading = loading.min(i32::from(
++            UNLOADED - c.strength[ADAPTIVE_LOADING].min(ENTITY_TICKING_STRENGTH),
++        ));
+         if c.entity_ticking > 0 {
+             loading = loading.min(i32::from(ENTITY_TICKING));
+             sim = sim.min(i32::from(ENTITY_TICKING));
+@@ -465,6 +473,14 @@ impl Propagated {
+         diff(&old.players, &new.players, |p, added| {
+             self.source(PLAYER, p, player, added)
+         });
++        diff(
++            old.player_views.as_deref().unwrap_or_default(),
++            new.player_views.as_deref().unwrap_or_default(),
++            |(p, radius), added| {
++                let strength = radius.clamp(0, 32) as u8 + ENTITY_TICKING_STRENGTH;
++                self.source(ADAPTIVE_LOADING, p, strength, added);
++            },
++        );
+         diff(&old.forced, &new.forced, |p, added| {
+             self.source(OTHER, p, ENTITY_TICKING_STRENGTH, added)
+         });
+@@ -491,7 +507,7 @@ impl Propagated {
+ 
+     /// Spreads the sources changed since the last call.
+     pub(super) fn propagate(&mut self) {
+-        for field in [PLAYER, OTHER, LOADING_ONLY] {
++        for field in [PLAYER, OTHER, LOADING_ONLY, ADAPTIVE_LOADING] {
+             if self.pending[field].is_empty() {
+                 continue;
+             }
+diff --git a/crates/horizon-client/src/ticket_levels/tests.rs b/crates/horizon-client/src/ticket_levels/tests.rs
+index 5a4dce41..cd5532d1 100644
+--- a/crates/horizon-client/src/ticket_levels/tests.rs
++++ b/crates/horizon-client/src/ticket_levels/tests.rs
+@@ -1327,3 +1327,128 @@ fn levels_cost() {
+         );
+     }
+ }
++
++/// Client 8 with simulation 10 loads out to 12, client 24 loads out to 26.
++/// Simulation, independent forced/viewed/portal tickets and overlapping
++/// views survive shrinking, moving, and removing the wider source.
++#[test]
++fn siderite_adaptive_loading_moves_and_resizes_without_changing_simulation() {
++    for record in [false, true] {
++        let mut tickets = ChunkTickets::default();
++        tickets.record_changes(record);
++        let mut sources = Sources {
++            players: vec![(0, 0), (40, 0)],
++            player_views: Some(vec![((0, 0), 10), ((40, 0), 24)]),
++            view_distance: 32,
++            simulation_distance: 10,
++            forced: vec![(-40, 0)],
++            viewed: vec![ViewedTicket {
++                center: (-70, 0),
++                radius: 2,
++                ticking: false,
++            }],
++            ..Sources::default()
++        };
++        tickets.add_portal((100, 0));
++        tickets.update(Some(sources.clone()));
++        let l = tickets.levels();
++        assert_eq!(tickets.loading_level(-10, 0), ENTITY_TICKING);
++        assert_eq!(tickets.loading_level(-11, 0), BLOCK_TICKING);
++        assert_eq!(tickets.loading_level(-12, 0), FULL);
++        assert_eq!(tickets.loading_level(-13, 0), UNLOADED);
++        assert_eq!(tickets.loading_level(66, 0), FULL);
++        assert_eq!(tickets.loading_level(67, 0), UNLOADED);
++        assert!(l.entity_ticking(10, 0));
++        assert!(l.block_ticking(11, 0));
++        assert!(!l.block_ticking(12, 0));
++        assert!(
++            !l.block_ticking(55, 0),
++            "wide loading does not increase simulation"
++        );
++        assert!(l.entity_ticking(-40, 0));
++        assert!(l.entity_ticking(100, 0));
++        assert_eq!(tickets.loading_level(-70, 0), FULL);
++        // Same centre, changed view setting: only the loading radius changes.
++        sources.player_views.as_mut().unwrap()[1].1 = 10;
++        tickets.update(Some(sources.clone()));
++        assert_eq!(tickets.loading_level(52, 0), FULL);
++        assert_eq!(tickets.loading_level(53, 0), UNLOADED);
++        assert!(tickets.levels().entity_ticking(50, 0));
++        // Move the second player near the first, then raise its radius.
++        sources.players[1] = (2, 0);
++        sources.player_views.as_mut().unwrap()[1] = ((2, 0), 24);
++        tickets.update(Some(sources.clone()));
++        assert_eq!(tickets.loading_level(28, 0), FULL);
++        assert_eq!(tickets.loading_level(29, 0), UNLOADED);
++        assert_eq!(tickets.loading_level(52, 0), UNLOADED);
++        // A wide and narrow source at the same chunk remain independent.
++        sources.players[1] = (0, 0);
++        sources.player_views.as_mut().unwrap()[1].0 = (0, 0);
++        tickets.update(Some(sources.clone()));
++        assert_eq!(tickets.loading_level(26, 0), FULL);
++        sources.players.pop();
++        sources.player_views.as_mut().unwrap().pop();
++        tickets.update(Some(sources.clone()));
++        assert_eq!(tickets.loading_level(12, 0), FULL);
++        assert_eq!(tickets.loading_level(13, 0), UNLOADED);
++        assert!(tickets.levels().entity_ticking(10, 0));
++        // Far sources build a tiled map. Removing everyone keeps the other ticket types.
++        sources.players.push((5000, 0));
++        sources.player_views.as_mut().unwrap().push(((5000, 0), 32));
++        tickets.update(Some(sources.clone()));
++        assert_eq!(tickets.loading_level(5034, 0), FULL);
++        assert_eq!(tickets.loading_level(5035, 0), UNLOADED);
++        sources.players.clear();
++        sources.player_views.as_mut().unwrap().clear();
++        tickets.update(Some(sources));
++        assert_eq!(tickets.loading_level(0, 0), UNLOADED);
++        assert!(tickets.levels().entity_ticking(-40, 0));
++        assert!(tickets.levels().entity_ticking(100, 0));
++        assert_eq!(tickets.loading_level(-70, 0), FULL);
++    }
++}
++
++/// Adaptive terrain must not change any original simulation level, including
++/// the FULL ring used by terrain packing. The fixture independently computes
++/// client radius with a simulation floor and compares the existing uniform
++/// server path at the same configured distances.
++#[test]
++fn siderite_adaptive_loading_preserves_the_original_simulation_map() {
++    for record in [false, true] {
++        for max in [2, 8, 10, 11, 32] {
++            for simulation in [0, 2, 10, 32] {
++                let sources = Sources {
++                    players: vec![(0, 0), (15, 1)],
++                    view_distance: max,
++                    simulation_distance: simulation,
++                    ..Sources::default()
++                };
++                let mut uniform = ChunkTickets::default();
++                uniform.record_changes(record);
++                uniform.update(Some(sources.clone()));
++                let mut adaptive = ChunkTickets::default();
++                adaptive.record_changes(record);
++                let mut source = sources;
++                source.player_views = Some(vec![
++                    ((0, 0), 8.min(max).max(simulation.min(max))),
++                    ((15, 1), 24.min(max).max(simulation.min(max))),
++                ]);
++                adaptive.update(Some(source));
++                let a = adaptive.levels();
++                let b = uniform.levels();
++                for z in -35..=35 {
++                    for x in -35..=50 {
++                        assert_eq!(
++                            a.simulation_level(x, z),
++                            b.simulation_level(x, z),
++                            "simulation level {x},{z}, max={max}, sim={simulation}, record={record}"
++                        );
++                        assert_eq!(a.entity_ticking(x, z), b.entity_ticking(x, z));
++                        assert_eq!(a.block_ticking(x, z), b.block_ticking(x, z));
++                        assert_eq!(a.random_ticking(x, z), b.random_ticking(x, z));
++                    }
++                }
++            }
++        }
++    }
++}
 diff --git a/crates/horizon-command/src/tests.rs b/crates/horizon-command/src/tests.rs
 index 88fae422..984013c2 100644
 --- a/crates/horizon-command/src/tests.rs

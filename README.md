@@ -137,6 +137,24 @@ verification on and add your account to the whitelist. Once the server reports
 save and shut down. For subsequent starts use only the last command.
 See [Horizon hosting](https://github.com/horizon-rust/horizon/blob/d46e9fd29e1ee8e2739beabab7a3b86544baaaa2/docs/hosting.md) for server settings.
 
+### Adaptive terrain loading
+
+On dedicated Siderite servers, `view-distance` is the maximum normal generated
+view. Each player keeps terrain according to their current client view (or
+plugin-set view), with a floor at the server's simulation distance, capped by
+`view-distance`. The usual client tracking and lighting margins remain. For
+example, view 32, simulation 10 and a client requesting 8 keep a generated
+loading radius of 10 plus the two-chunk FULL margin rather than 32 plus two.
+A player requesting 32 still receives the configured maximum. Neither simulation
+distance nor separately forced, portal, spawn or viewed-area tickets change.
+The optional `max_view_distance` saved-only far ring is not a generation request.
+
+This Siderite policy changes the upstream vanilla loading footprint outside
+the configured simulation range; integrated and LAN worlds keep their previous
+behavior. Set `SIDERITE_ADAPTIVE_VIEW_DISTANCE=0` in the server process
+environment before startup to restore the upstream fixed loading radius.
+
+
 ## Update Horizon
 
 The Git submodule at `horizon/` is the version pin. The build tool applies the
